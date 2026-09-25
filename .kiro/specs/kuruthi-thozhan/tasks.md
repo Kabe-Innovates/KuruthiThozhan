@@ -4,7 +4,7 @@
 
 This plan implements KuruthiThozhan in **TypeScript** using a hexagonal (ports-and-adapters)
 architecture. The pure functional domain core (compatibility matrix, vicinity/radius math,
-matching, cooldown/date arithmetic, rate-limit counters, status aggregation, message rendering)
+matching, cooldown/date arithmetic, rate-limit counters, status aggregation, m(essage rendering)
 is built and property-tested first, then wrapped by impure services, the conversation
 orchestrator, and finally the `TelegramAdapter`.
 
@@ -32,50 +32,50 @@ Testing approach (per design "Testing Strategy"):
 
 ### Phase 1 — Complete System on Telegram
 
-- [-] 1. Set up project structure and tooling
-  - [ ] 1.1 Initialize TypeScript project and test tooling
+- [x] 1. Set up project structure and tooling
+  - [x] 1.1 Initialize TypeScript project and test tooling
     - Create `package.json`, `tsconfig.json` (strict mode), and `src/` layout: `src/domain/`, `src/services/`, `src/orchestrator/`, `src/adapters/`
     - Add and configure the test runner (Vitest) and **fast-check** for property-based tests; add a lint/format setup
     - Add an npm `test` script that runs once (e.g. `vitest --run`)
     - _Requirements: 7.1_
 
-- [ ] 2. Domain value types, entities, and blood-type parsing
-  - [ ] 2.1 Define value types and enumerations
+- [x] 2. Domain value types, entities, and blood-type parsing
+  - [x] 2.1 Define value types and enumerations
     - Implement `BloodType`, `AvailabilityStatus`, `Urgency`, `MatchPreference`, `MatchTier`, `RequestStatus`, `AlertState`, `VerificationStatus`, `Platform` in `src/domain/types.ts`
     - _Requirements: 1.3, 2.2, 4.1, 10.4_
 
-  - [ ] 2.2 Define core entity interfaces
+  - [x] 2.2 Define core entity interfaces
     - Implement `DonorProfile`, `PlatformAccount`, `Hospital`, `BloodRequest`, `Alert`, `Location`, `EncryptedLocation`, `InteractionRecord`, `LegitimacyReport` in `src/domain/entities.ts`
     - _Requirements: 6.7, 4.1, 8.1_
 
-  - [ ] 2.3 Implement blood-type parsing and canonicalization
+  - [x] 2.3 Implement blood-type parsing and canonicalization
     - Case-insensitive, whitespace-tolerant parse of the eight standard types to canonical `BloodType`; reject all other strings; provide canonical render in `src/domain/bloodType.ts`
     - _Requirements: 1.3_
 
-  - [ ]* 2.4 Write property test for blood-type parsing
+  - [x]* 2.4 Write property test for blood-type parsing
     - **Property 1: Blood type parsing round-trip and case-insensitivity**
     - **Validates: Requirements 1.3**
 
-- [ ] 3. Blood compatibility matrix (pure)
-  - [ ] 3.1 Implement ABO/Rh compatibility functions
+- [x] 3. Blood compatibility matrix (pure)
+  - [x] 3.1 Implement ABO/Rh compatibility functions
     - Implement `isCompatible(donor, recipient)` and `compatibleDonorTypes(requested)` in `src/domain/compatibility.ts` per the donor→recipient RBC matrix in the design
     - _Requirements: 10.1_
 
-  - [ ]* 3.2 Write property test for the compatibility matrix
+  - [x]* 3.2 Write property test for the compatibility matrix
     - **Property 46: ABO/Rh compatibility matrix**
     - **Validates: Requirements 10.1**
 
-- [ ] 4. Vicinity and radius logic (pure)
-  - [ ] 4.1 Implement distance, radius check, and radius expansion
+- [x] 4. Vicinity and radius logic (pure)
+  - [x] 4.1 Implement distance, radius check, and radius expansion
     - Implement `withinRadius(donor, hospital, radiusKm)` (haversine) and `nextRadius(currentKm)` (+5 km up to 50 km ceiling) in `src/domain/vicinity.ts`
     - _Requirements: 4.4, 4.7_
 
-  - [ ]* 4.2 Write property test for radius expansion
+  - [x]* 4.2 Write property test for radius expansion
     - **Property 23: Radius expansion sequence**
     - **Validates: Requirements 4.7**
 
-- [ ] 5. Matching engine (pure core)
-  - [ ] 5.1 Implement eligibility, matching, and tiered ranking
+- [x] 5. Matching engine (pure core)
+  - [x] 5.1 Implement eligibility, matching, and tiered ranking
     - Implement `eligible(donor, now)`, `match(request, donors, radiusKm)`, and `rankByTier(matches, requestedType)` in `src/domain/matching.ts`, composing compatibility and vicinity; a match requires compatible type AND within radius AND `available` AND not committed to another active request
     - _Requirements: 4.4, 2.5, 10.2, 10.3_
 
@@ -90,20 +90,20 @@ Testing approach (per design "Testing Strategy"):
 - [ ] 6. Checkpoint - pure matching core
   - Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 7. Profile management service
-  - [ ] 7.1 Implement cooldown date arithmetic and last-donation validation
+- [x] 7. Profile management service
+  - [x] 7.1 Implement cooldown date arithmetic and last-donation validation
     - Implement `computeCooldownEnd(lastDonationDate)` (+56 days) and date validation (not future, ≤ 56 days past) in `src/services/profile.ts`
     - _Requirements: 2.3, 2.4_
 
-  - [ ]* 7.2 Write property test for cooldown end-date arithmetic
+  - [x]* 7.2 Write property test for cooldown end-date arithmetic
     - **Property 10: Cooldown end-date arithmetic**
     - **Validates: Requirements 2.3**
 
-  - [ ]* 7.3 Write property test for last-donation date validation
+  - [x]* 7.3 Write property test for last-donation date validation
     - **Property 11: Last-donation date validation**
     - **Validates: Requirements 2.4**
 
-  - [ ] 7.4 Implement availability/profile updates and cooldown expiry pass
+  - [x] 7.4 Implement availability/profile updates and cooldown expiry pass
     - Implement `setAvailability`, `updateProfile`, and `expireCooldowns(now)` in `src/services/profile.ts`; availability ∈ {available, unavailable, cooldown}; expired cooldown flips to `available` with notification
     - _Requirements: 2.1, 2.2, 2.6_
 
@@ -120,15 +120,15 @@ Testing approach (per design "Testing Strategy"):
     - **Validates: Requirements 2.6**
 
 - [ ] 8. Privacy / data layer
-  - [ ] 8.1 Implement encrypted location storage
+  - [x] 8.1 Implement encrypted location storage
     - Implement encrypt-at-rest persistence and decrypt-for-matching in `src/services/privacy.ts`; plaintext coordinates exist only transiently and are never emitted outward
     - _Requirements: 6.1_
 
-  - [ ]* 8.2 Write property test for location encryption round-trip and non-leakage
+  - [x]* 8.2 Write property test for location encryption round-trip and non-leakage
     - **Property 29: Location encryption round-trip and non-leakage**
     - **Validates: Requirements 6.1**
 
-  - [ ] 8.3 Implement anonymized match exposure and on-accept reveal
+  - [x] 8.3 Implement anonymized match exposure and on-accept reveal
     - Implement `anonymizedMatchCount(matches)` and `revealOnAccept(donor)` (platform id only, never coordinates) in `src/services/privacy.ts`
     - _Requirements: 6.2, 6.3, 6.4_
 
@@ -156,21 +156,21 @@ Testing approach (per design "Testing Strategy"):
     - **Property 33: Data minimization**
     - **Validates: Requirements 6.7**
 
-- [ ] 9. Cross-platform identity resolution
-  - [ ] 9.1 Implement identity unification and preferred-platform routing
+- [x] 9. Cross-platform identity resolution
+  - [x] 9.1 Implement identity unification and preferred-platform routing
     - Implement `resolveIdentity(phone)` (salted phone hash → single `DonorProfile`) and preferred/last-interacted platform selection in `src/services/identity.ts`
     - _Requirements: 7.2, 7.4, 7.5_
 
-  - [ ]* 9.2 Write property test for identity unification and preferred routing
+  - [x]* 9.2 Write property test for identity unification and preferred routing
     - **Property 35: Identity unification and preferred routing**
     - **Validates: Requirements 7.4, 7.5**
 
 - [ ] 10. Hospital verification service
-  - [ ] 10.1 Implement hospital registration with field and format validation
+  - [x] 10.1 Implement hospital registration with field and format validation
     - Implement `register(details)` collecting name, registration number, address, phone, email, with required-field completeness and registration-number format validation at input time in `src/services/hospitalVerification.ts`
     - _Requirements: 3.1, 3.7_
 
-  - [ ]* 10.2 Write property test for hospital required-fields completeness
+  - [x]* 10.2 Write property test for hospital required-fields completeness
     - **Property 14: Hospital required-fields completeness**
     - **Validates: Requirements 3.1**
 
@@ -178,7 +178,7 @@ Testing approach (per design "Testing Strategy"):
     - **Property 18: Registration-number format validation**
     - **Validates: Requirements 3.7**
 
-  - [ ] 10.4 Implement verification decision, token issuance, and broadcast authorization
+  - [x] 10.4 Implement verification decision, token issuance, and broadcast authorization
     - Implement `verify(pending)`, `issueToken(hospital)` (expiry = issuance + 365 days), and `canBroadcast(hospital)` (false if not VERIFIED or suspended) in `src/services/hospitalVerification.ts`
     - _Requirements: 3.2, 3.3, 3.5, 9.7_
 
@@ -199,15 +199,15 @@ Testing approach (per design "Testing Strategy"):
     - **Validates: Requirements 3.6**
 
 - [ ] 11. Rate limit & abuse prevention service
-  - [ ] 11.1 Implement open-request limit
+  - [x] 11.1 Implement open-request limit
     - Implement `openRequestCount(hospital)` and `canCreateRequest(hospital)` (≤ 10 open/unfulfilled) in `src/services/rateLimit.ts`
     - _Requirements: 9.1, 9.3_
 
-  - [ ]* 11.2 Write property test for open-request limit
+  - [x]* 11.2 Write property test for open-request limit
     - **Property 42: Open-request limit**
     - **Validates: Requirements 9.1, 9.3**
 
-  - [ ] 11.3 Implement per-donor rolling 24h alert cap
+  - [x] 11.3 Implement per-donor rolling 24h alert cap
     - Implement `donorAlertCount24h(donor, now)` and cap evaluation (≤ 3 per rolling 24h) in `src/services/rateLimit.ts`
     - _Requirements: 9.2_
 
@@ -244,15 +244,15 @@ Testing approach (per design "Testing Strategy"):
     - _Requirements: 5.6, 8.4_
 
 - [ ] 14. Alert content and dispatch service
-  - [ ] 14.1 Implement alert construction with content and tier labeling
+  - [x] 14.1 Implement alert construction with content and tier labeling
     - Implement `buildAlert(request, donor, tier)` producing an `OutboundMessage` with hospital name, blood type, urgency, distance, single-tap accept/decline, "report not legitimate" action, and exact/compatible tier label in `src/services/alert.ts`
     - _Requirements: 4.6, 5.1, 9.5, 10.3_
 
-  - [ ]* 14.2 Write property test for alert content completeness
+  - [-]* 14.2 Write property test for alert content completeness
     - **Property 22: Alert content completeness**
     - **Validates: Requirements 4.6, 5.1, 9.5**
 
-  - [ ]* 14.3 Write property test for match-tier labeling
+  - [-]* 14.3 Write property test for match-tier labeling
     - **Property 48: Match-tier labeling**
     - **Validates: Requirements 10.3**
 
@@ -272,24 +272,24 @@ Testing approach (per design "Testing Strategy"):
     - **Property 47: Tiered dispatch ordering with default preference**
     - **Validates: Requirements 10.2, 10.5**
 
-- [ ] 15. Alert response, lifecycle, and delivery
-  - [ ] 15.1 Implement accept/decline handling and alert expiry
+- [x] 15. Alert response, lifecycle, and delivery
+  - [x] 15.1 Implement accept/decline handling and alert expiry
     - Implement `recordResponse(alert, response)` (accept prompts ETA, notifies hospital with donor id + ETA, returns hospital name + directions; decline records and preserves eligibility) and `expireAlert(alert, now)` (→ EXPIRED, notify donor, continue matching) in `src/services/alertLifecycle.ts`
     - _Requirements: 5.2, 5.3, 5.4_
 
-  - [ ]* 15.2 Write property test for accept flow notification
+  - [-]* 15.2 Write property test for accept flow notification
     - **Property 24: Accept flow notification**
     - **Validates: Requirements 5.2**
 
-  - [ ]* 15.3 Write property test for decline preserving eligibility
+  - [-]* 15.3 Write property test for decline preserving eligibility
     - **Property 25: Decline preserves eligibility**
     - **Validates: Requirements 5.3**
 
-  - [ ]* 15.4 Write property test for alert expiry transition
+  - [-]* 15.4 Write property test for alert expiry transition
     - **Property 26: Alert expiry transition**
     - **Validates: Requirements 5.4**
 
-  - [ ] 15.5 Implement fulfillment stop and manual-close notifications
+  - [x] 15.5 Implement fulfillment stop and manual-close notifications
     - Implement `onFulfilled(request)` (stop further alerts, notify remaining donors) and manual-close behavior (→ CLOSED, notify accepted-but-not-arrived donors, halt unresponded alerts) in `src/services/alertLifecycle.ts`
     - _Requirements: 5.5, 5.7_
 
@@ -301,7 +301,7 @@ Testing approach (per design "Testing Strategy"):
     - **Property 28: Manual close behavior**
     - **Validates: Requirements 5.6, 5.7**
 
-  - [ ] 15.8 Implement delivery retry and preferred-platform failover
+  - [x] 15.8 Implement delivery retry and preferred-platform failover
     - Implement `deliverWithRetry(payload, donor)` in `src/services/delivery.ts`: retry up to 3 times over 60s, then fail over to the donor's next preferred platform (uses identity routing)
     - _Requirements: 7.7, 7.4, 7.5_
 
@@ -310,7 +310,7 @@ Testing approach (per design "Testing Strategy"):
     - **Validates: Requirements 7.7**
 
 - [ ] 16. Request tracking service
-  - [ ] 16.1 Implement status aggregation
+  - [x] 16.1 Implement status aggregation
     - Implement `status(request)` counts (sent/accepted/declined/expired/pending) with the invariant `pending = sent − (accepted + declined + expired)` in `src/services/tracking.ts`
     - _Requirements: 8.1_
 
@@ -318,7 +318,7 @@ Testing approach (per design "Testing Strategy"):
     - **Property 38: Status aggregation invariant**
     - **Validates: Requirements 8.1**
 
-  - [ ] 16.3 Implement response updates and fulfillment transition
+  - [x] 16.3 Implement response updates and fulfillment transition
     - Implement `onAccept` (update ≤ 5s, fulfillment check), `onDecline`/`onExpire` (update ≤ 30s), marking FULFILLED when accepted count equals required units in `src/services/tracking.ts`
     - _Requirements: 8.2, 8.3, 8.5_
 
@@ -346,7 +346,7 @@ Testing approach (per design "Testing Strategy"):
   - Ensure all tests pass, ask the user if questions arise.
 
 - [ ] 18. Conversation orchestrator and registration flow
-  - [ ] 18.1 Implement donor registration flow
+  - [x] 18.1 Implement donor registration flow
     - Implement `RegistrationService` in `src/orchestrator/registration.ts`: sequential prompts (blood type → location → consent), bounded re-prompts (≤ 3 for blood type and location), GPS or ≤100-char name location acceptance, consent gating, existing-account detection/routing, and completion confirmation summarizing stored profile + update instructions
     - _Requirements: 1.1, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9_
 
@@ -383,11 +383,11 @@ Testing approach (per design "Testing Strategy"):
     - **Validates: Requirements 1.10**
 
 - [ ] 19. Platform adapter port and Telegram adapter
-  - [ ] 19.1 Define the PlatformAdapter port and message models
+  - [x] 19.1 Define the PlatformAdapter port and message models
     - Define `PlatformAdapter`, `InboundMessage`, `OutboundMessage`, `PlatformPayload`, `DeliveryResult` in `src/adapters/port.ts`; `render` contract must preserve every informational field
     - _Requirements: 7.1, 7.6_
 
-  - [ ] 19.2 Implement the Telegram adapter
+  - [x] 19.2 Implement the Telegram adapter
     - Implement `TelegramAdapter` (`parseInbound`, `render`, `send`, `supportsQuickReplies`) in `src/adapters/telegram.ts` using inline buttons for single-tap accept/decline/report; preserve all outbound fields
     - _Requirements: 5.1, 7.6_
 
