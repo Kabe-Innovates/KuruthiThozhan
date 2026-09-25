@@ -1,92 +1,103 @@
-# 05. Mini-Project Roadmap & Team Tasks
+# 05. Mini-Project Roadmap and Team Tasks
 
-This guide defines the practical implementation roadmap, workload distribution across team members, and the demonstration plan for our college mini-project review.
+This document defines the implementation roadmap, team workload allocation, academic defense strategy, and live demonstration plan for the college mini-project evaluation.
 
 ---
 
-## 👥 Team Workload & Task Allocation
+## Team Workload and Task Allocation
 
 ```text
 ┌─────────────────────────┬─────────────────────────┬─────────────────────────┐
-│       MEMBER 1          │        MEMBER 2         │        MEMBER 3         │
-│   (Bot & Deployment)    │   (Flows & Verification)│   (Docs & Evaluation)   │
+│        MEMBER 1         │        MEMBER 2         │        MEMBER 3         │
+│   (Bot and Runtime)     │  (Flows and Verification)│  (Documentation & Viva) │
 ├─────────────────────────┼─────────────────────────┼─────────────────────────┤
-│ • Wire Telegram token   │ • Emergency request flow│ • Final Project Report  │
-│ • Long-polling runner   │ • Requisition Slip OCR  │ • PPT Presentation     │
-│ • Cloud VPS deployment  │ • Auto-lock state logic │ • Live Demo Script Prep │
+│ • Telegram Bot setup    │ • Chapter deep-link flow│ • Formal Project Report │
+│ • Long-polling runner   │ • Presence status toggle│ • Presentation slides   │
+│ • Hosting deployment    │ • Requisition OCR check │ • Live demo coordination│
+│ • State store wiring    │ • Auto-lock transition  │ • Metric tracking       │
 └─────────────────────────┴─────────────────────────┴─────────────────────────┘
 ```
 
 ---
 
-### Detailed Role Descriptions
+## Detailed Task Responsibilities
 
-#### 🛠️ Member 1: Bot Runtime & Telegram Integration
-- **Goal:** Get the Telegram bot live and running on real devices.
+### Member 1: Bot Runtime and Telegram Integration
+- **Objective:** Establish the live operational bot daemon.
 - **Tasks:**
-  1. Create a bot using Telegram `@BotFather` and retrieve the API token.
-  2. Implement `src/main.ts` in `kuruthi-thozhan-telegram/` to start long-polling and connect inbound messages to the `TelegramAdapter`.
-  3. Deploy the bot to a free-tier hosting platform (Render / Railway / AWS EC2 Micro) or configure local polling for the demo.
+  1. Register bot via `@BotFather` and secure the Telegram API authentication token.
+  2. Implement `src/main.ts` in `kuruthi-thozhan-telegram/` to manage inbound polling and dispatch to the `TelegramAdapter`.
+  3. Deploy the runtime daemon to a cloud platform (Render, Railway, or AWS EC2 free tier).
 
-#### 🧠 Member 2: Request Flow & Verification
-- **Goal:** Enable anyone to raise requests and test slip verification.
+### Member 2: Conversational Flows and Verification
+- **Objective:** Implement state machines for institutional onboarding and requests.
 - **Tasks:**
-  1. Build the multi-step conversational state machine for request creation (`Blood Group` ➔ `Hospital` ➔ `Units`).
-  2. Prototype lightweight OCR (using `tesseract.js` or Google Vision API) to verify hospital stamps and dates on blood requisition slips.
-  3. Wire the auto-lock state machine so requests lock automatically when donor commitments equal required units.
+  1. Build the deep-link chapter parser (`/start <chapter_id>`) for 15-second club onboarding.
+  2. Implement the presence toggle (`/status`) for students on vacation or leave.
+  3. Integrate basic OCR or template matching for blood requisition slip verification.
+  4. Ensure auto-lock state transitions when required units equal committed units.
 
-#### 📊 Member 3: Documentation, Project Report & Live Demo
-- **Goal:** Ensure top academic grades and flawless presentation.
+### Member 3: Academic Report, Viva Presentation, and Demo
+- **Objective:** Secure maximum academic evaluation scores and oversee live demonstration.
 - **Tasks:**
-  1. Prepare the formal Mini-Project Report conforming to college department guidelines (Abstract, Literature Survey, Architecture, Methodology, Results).
-  2. Design the project presentation slide deck (highlighting Hexagonal Architecture and Property-Based Testing).
-  3. Coordinate the live 2-phone demonstration script during the project viva.
+  1. Author the formal Mini-Project Report according to department guidelines.
+  2. Construct the technical presentation deck emphasizing Hexagonal Architecture and Property-Based Testing.
+  3. Lead the live 2-phone demonstration during the project viva.
 
 ---
 
-## 📅 4-Week Milestone Roadmap
+## 4-Week Milestone Roadmap
 
 ```mermaid
 flowchart LR
-    M1["Week 1:<br/>Bot Bootstrap<br/>& Token Wiring"] --> M2["Week 2:<br/>Live 2-Phone<br/>Alerts Demo"]
-    M2 --> M3["Week 3:<br/>Slip OCR &<br/>Auto-Lock"]
-    M3 --> M4["Week 4:<br/>Report, PPT<br/>& Viva Prep"]
+    M1["Week 1:<br/>Runtime Bootstrap<br/>& Token Wiring"] --> M2["Week 2:<br/>Chapter Onboarding<br/>& 2-Phone Demo"]
+    M2 --> M3["Week 3:<br/>Presence Toggle<br/>& Requisition Check"]
+    M3 --> M4["Week 4:<br/>Final Report<br/>& Viva Rehearsal"]
 ```
 
-- **Week 1 (Bot Bootstrap):** Connect `kuruthi-thozhan-telegram` to a live BotFather bot token. Verify that `/start` on a real phone registers a donor profile.
-- **Week 2 (Targeted Dispatch):** Simulate a blood request and receive a live 1-on-1 alert with `[✅ Accept]` / `[❌ Decline]` buttons on a second phone.
-- **Week 3 (Slip Verification & Auto-Lock):** Accept image uploads of blood requisition slips and confirm auto-locking once units are met.
-- **Week 4 (Submission Ready):** Finalize project documentation, compile test coverage metrics, and practice the live presentation.
+- **Week 1 (Bootstrap):** Run the Telegram adapter with real bot credentials; verify basic registration and blood group validation.
+- **Week 2 (Targeted Dispatch):** Test deep-linked chapter onboarding and trigger a live 1-to-1 alert between two smartphones.
+- **Week 3 (Presence and Verification):** Implement `/status` toggle for student presence and test photo upload of hospital slips.
+- **Week 4 (Submission):** Compile final project documentation, test execution reports, and finalize viva slide deck.
 
 ---
 
-## 📱 The Live 2-Phone Viva Demo Script
+## Strategic Viva Defense: Institutional Rollout
 
-During the project review, examiners will appreciate a live demonstration between two phones in the room:
+Examiners frequently challenge student health-tech projects with:
+> *"How will you convince people to download and use this? Without users, your system is useless."*
 
-1. **Setup (Before entering viva):**
-   - **Phone A (Donor Phone):** Has already opened the Telegram bot and registered as an **O+** donor in Guindy, Chennai.
-   - **Phone B (Requester Phone):** Ready to text the bot.
+### Defending the Institutional Model
+1. **Zero Public Acquisition Cost:** We do not market to individual strangers. We integrate directly with established student volunteer bodies (NSS, NCC, Youth Red Cross) and service organizations (Rotary, Lions Club).
+2. **Mutual Institutional Value:** Educational institutions are mandated to conduct blood donation drives and report social impact metrics for NAAC and NIRF accreditation. KuruthiThozhan gives club coordinators digital verification and aggregate impact reports (`/stats`), replacing unorganized paper registries.
+3. **High Spatial Concentration:** Onboarding a single campus unit immediately establishes 200 to 500 donors within a 5 km radius of surrounding hospitals, solving the critical cold-start liquidity problem.
 
-2. **Step 1: The Panic Scenario (Phone B):**
-   - Presenter tells examiners: *"Imagine an ICU emergency at Apollo Hospital, Greams Road. The patient needs 1 unit of O+ blood immediately."*
-   - On Phone B, the presenter sends: *"Need 1 unit of O+ blood at Apollo Hospital."*
+---
 
-3. **Step 2: Proximity Matching & The 1-on-1 Alert (Phone A):**
-   - Within 2 seconds, Phone A buzzes with a direct message:
+## Live 2-Phone Viva Demonstration Script
+
+1. **Pre-Demo Preparation:**
+   - **Phone A (Donor):** Pre-registered as a **B+** donor affiliated with a college NSS chapter (Presence: `ON_CAMPUS`).
+   - **Phone B (Requester):** Ready to initiate an emergency appeal.
+
+2. **Step 1: Emergency Initiation (Phone B):**
+   - Presenter: *"A casualty emergency has occurred at Apollo Hospital requiring 1 unit of B-Positive blood."*
+   - Phone B sends request details to the bot.
+
+3. **Step 2: Targeted 1-to-1 Alert (Phone A):**
+   - Phone A receives a direct notification within 2 seconds:
      ```text
-     🚨 URGENT BLOOD NEED 🚨
-     Hospital: Apollo Hospital (3.4 km away)
-     Blood Group: O-Positive (1 Unit)
-     Patient: Emergency ICU
+     URGENT REQUIREMENT
+     Hospital: Apollo Hospital (2.8 km away)
+     Blood Group: B-Positive (1 Unit)
+     Urgency: Critical
 
      Can you donate within 1 hour?
-     [ ✅ Yes, I can go ]   [ ❌ Cannot today ]
+     [Accept]   [Decline]
      ```
-   - Presenter explains: *"Notice this was not a group blast. It was a targeted 1-on-1 ping to an eligible donor within 5 km."*
+   - Presenter highlights: *"The alert is dispatched directly to an eligible, active campus donor without exposing anyone's personal mobile number."*
 
-4. **Step 3: Single-Tap Acceptance & Auto-Lock:**
-   - Presenter taps `[ ✅ Yes, I can go ]` on Phone A.
-   - Phone A enters ETA: *"25 minutes"*.
-   - Phone B immediately receives confirmation: *"Donor matched and on the way (ETA: 25 mins)!"*
-   - The bot announces the request is **FULFILLED and LOCKED**, proving that zombie messages cannot propagate.
+4. **Step 3: Commitment and Auto-Lock:**
+   - Phone A taps `[Accept]` and provides an estimated arrival time of 30 minutes.
+   - Phone B instantly receives donor confirmation and ETA.
+   - The bot marks the request as **FULFILLED (LOCKED)**, demonstrating prevention of redundant donor transit and zombie forward propagation.

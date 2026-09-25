@@ -9,10 +9,11 @@ KuruthiThozhan is an emergency blood donation dispatch system designed to elimin
 ## Key Capabilities
 
 - **Conversational Interface:** Donors and requesters interact entirely through standard messaging applications, removing the need for dedicated mobile downloads or account creation.
+- **Institutional and Community Pools:** Organizes donors into institutional chapters (College NSS/NCC units, Rotary/Lions clubs) and independent voluntary pools, ensuring high geographic donor density around medical clusters.
 - **Targeted Dispatch:** Emergency requests are matched against geographic coordinates and blood compatibility matrices, dispatching direct 1-to-1 alerts to qualified donors rather than broadcasting to public groups.
 - **State-Managed Requests:** Active requests track donor commitments and automatically transition to a locked state once required units are fulfilled, preventing outdated message propagation.
 - **Privacy by Design:** Donor coordinates and personal identifiers are tokenized and shielded during the matching phase.
-- **Eligibility Enforcement:** Built-in cooldown scheduling enforces standard medical intervals between donations.
+- **Eligibility and Presence Enforcement:** Built-in cooldown scheduling enforces standard medical intervals between donations, while presence toggles prevent dispatching to students away on academic breaks.
 
 ## Architecture
 
