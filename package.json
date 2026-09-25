@@ -8,6 +8,8 @@
     "kuruthi-thozhan-telegram"
   ],
   "scripts": {
+    "build": "npm run build --workspace=kuruthi-thozhan-telegram",
+    "start": "npm run start --workspace=kuruthi-thozhan-telegram",
     "test": "npm run test --workspace=kuruthi-thozhan-telegram",
     "test:watch": "npm run test:watch --workspace=kuruthi-thozhan-telegram",
     "typecheck": "npm run typecheck --workspace=kuruthi-thozhan-telegram",

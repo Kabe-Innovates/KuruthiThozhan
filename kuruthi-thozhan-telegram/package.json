@@ -8,6 +8,8 @@
     "node": ">=18"
   },
   "scripts": {
+    "build": "tsc",
+    "start": "node dist/src/main.js",
     "test": "vitest --run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
