@@ -1,159 +1,92 @@
-# KuruthiThozhan (குருதித்தோழன்)
+# KuruthiThozhan
 
-> **Zero-Friction, Emergency-First Conversational Blood Dispatch System**  
-> *Connecting verified emergency blood needs to willing nearby donors in real-time — without apps, websites, or spam.*
+Conversational Emergency Blood Donation Dispatch System.
 
-[![Test Suite](https://img.shields.io/badge/tests-282%20passed-brightgreen.svg)](kuruthi-thozhan-telegram)
-[![Architecture](https://img.shields.io/badge/architecture-hexagonal%20%2F%20DDD-blue.svg)](kuruthi-thozhan-telegram)
-[![Testing](https://img.shields.io/badge/verification-property--based%20(fast--check)-orange.svg)](kuruthi-thozhan-telegram)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+## Overview
 
----
+KuruthiThozhan is an emergency blood donation dispatch system designed to eliminate the friction and latency inherent in standalone mobile applications and static donor registries. Operating directly within messaging networks (Telegram and WhatsApp), the platform coordinates verified patient blood requirements with eligible nearby donors in real time.
 
-## 📌 The Problem
+## Key Capabilities
 
-Every day in hospitals and ICUs, doctors tell panicked families: *"Arrange 2 units of blood immediately."*
+- **Conversational Interface:** Donors and requesters interact entirely through standard messaging applications, removing the need for dedicated mobile downloads or account creation.
+- **Targeted Dispatch:** Emergency requests are matched against geographic coordinates and blood compatibility matrices, dispatching direct 1-to-1 alerts to qualified donors rather than broadcasting to public groups.
+- **State-Managed Requests:** Active requests track donor commitments and automatically transition to a locked state once required units are fulfilled, preventing outdated message propagation.
+- **Privacy by Design:** Donor coordinates and personal identifiers are tokenized and shielded during the matching phase.
+- **Eligibility Enforcement:** Built-in cooldown scheduling enforces standard medical intervals between donations.
 
-Traditional solutions universally fail:
-1. **The App Graveyard:** Nobody keeps a dedicated blood app on their phone for an event that happens once a year.
-2. **Static Directories:** Web registries rot into phone graveyards where 90% of listed numbers are unreachable, moved, or medically ineligible.
-3. **The WhatsApp Forwarding Storm:**
-   - **No State Management:** Requests get forwarded hundreds of times and continue circulating as "zombie messages" weeks after the patient is discharged.
-   - **Privacy Leaks:** Attendants' and patients' phone numbers are exposed permanently on public groups.
-   - **The Bystander Effect:** Blasting 500 people in a group causes everyone to assume someone else will help.
+## Architecture
 
----
-
-## 💡 The KuruthiThozhan Solution
-
-**The Golden Rule:** *If a distressed family member or a willing donor has to download an app, create an account, or navigate a website, the solution has failed.*
-
-KuruthiThozhan lives **100% inside messaging channels** (Telegram for rapid zero-cost prototyping, and WhatsApp for public scale):
-
-- **Zero-Friction Onboarding:** Donors register in 30 seconds via chat with their blood group and general location.
-- **1-on-1 Targeted Dispatch:** When an emergency occurs, the engine pings 5–10 eligible donors personally within a specific radius (eliminating the bystander effect).
-- **Single-Tap Actionable Alerts:** Donors receive alerts with native interactive buttons (`[✅ Accept]` / `[❌ Decline]`).
-- **Instant Auto-Lock:** The moment required units are committed, the request is closed and unfulfilled alerts are cancelled, completely terminating zombie messages.
-- **Medical Cooldowns & Eligibility:** Enforces strict 56–90 day donation intervals automatically.
-- **Privacy by Design:** Donor coordinates and phone numbers are tokenized and shielded.
-
----
-
-## 🏛 Architecture
-
-KuruthiThozhan is engineered using **Hexagonal Architecture (Ports and Adapters)** with a strictly pure, side-effect-free domain core:
+The system is structured using a hexagonal (ports and adapters) pattern. Core domain business logic—including compatibility mapping, spherical distance calculations, and cooldown arithmetic—is isolated from transport adapters and platform APIs.
 
 ```mermaid
 flowchart TD
-    subgraph Inbound["Inbound Platforms"]
-        TG["Telegram Bot<br/>(Proto & Demo)"]
-        WA["WhatsApp Cloud API<br/>(Future Scale)"]
+    subgraph Inbound["Inbound Transports"]
+        Telegram["Telegram Platform Adapter"]
+        WhatsApp["WhatsApp Cloud API Adapter"]
     end
 
-    subgraph Ports["Ports Layer"]
-        PA["PlatformAdapter Port"]
+    subgraph Ports["Ports"]
+        PlatformPort["PlatformAdapter Interface"]
     end
 
-    subgraph Core["Pure Domain Core"]
-        Matrix["ABO/Rh Compatibility Matrix"]
-        Vicinity["Haversine Vicinity Math"]
-        Matching["Proximity & Tier Matching"]
-        Cooldown["Cooldown & Date Arithmetic"]
-        Privacy["Location & Identity Tokenizer"]
+    subgraph Core["Domain Core"]
+        Compatibility["Compatibility Matrix"]
+        Vicinity["Vicinity Engine"]
+        Cooldown["Cooldown Scheduler"]
+        Matcher["Dispatch Matcher"]
     end
 
-    subgraph Orchestrator["Application & Orchestrator"]
-        Reg["Registration State Machine"]
-        Alert["Alert Lifecycle & Rate Limiter"]
+    subgraph Application["Application Services"]
+        Orchestrator["Conversation Orchestrator"]
+        RateLimiter["Rate Limiter"]
+        Privacy["Privacy Tokenizer"]
     end
 
-    TG --> PA
-    WA -.-> PA
-    PA --> Orchestrator
-    Orchestrator --> Core
+    Telegram --> PlatformPort
+    WhatsApp -.-> PlatformPort
+    PlatformPort --> Orchestrator
+    Orchestrator --> Application
+    Application --> Core
 ```
 
----
-
-## 📂 Repository Structure
-
-This repository is organized as a modular project / monorepo:
+## Repository Structure
 
 ```text
 KuruthiThozhan/
-├── kuruthi-thozhan-telegram/   # Telegram bot implementation & domain engine
-│   ├── src/
-│   │   ├── domain/             # Pure domain logic (compatibility, vicinity, types)
-│   │   ├── services/           # Privacy, rate limiting, verification, tracking
-│   │   ├── orchestrator/       # Conversation state machines
-│   │   └── adapters/           # Telegram wire-format & inline keyboard adapter
-│   ├── package.json            # Package dependencies & test runner
-│   ├── tsconfig.json           # Strict TypeScript configuration
-│   └── README.md               # Package documentation
-├── .kiro/                      # System specifications, requirements & design specs
-│   └── specs/kuruthi-thozhan/  # Detailed design.md, requirements.md, tasks.md
-├── package.json                # Root monorepo workspace configuration
-├── .gitignore
-├── LICENSE
-└── README.md                   # Project overview & roadmap
+├── kuruthi-thozhan-telegram/   # Telegram bot implementation and domain core
+├── docs/                       # System documentation and specifications
+├── package.json                # Workspace configuration
+├── LICENSE                     # MIT License
+└── README.md
 ```
 
----
-
-## 🧪 Testing & Verification
-
-The core engine is validated with **Property-Based Testing (PBT)** using `fast-check` and `vitest`. Instead of a few hand-picked examples, thousands of randomized inputs verify invariant mathematical and business properties:
-
-- **282 tests passing** across 30 test suites.
-- 100% verification of ABO/Rh compatibility, Haversine spherical math, and privacy encryption round-trips.
-
-```bash
-# Run all tests across the monorepo
-npm test
-
-# Run tests in watch mode
-npm run test:watch
-
-# Run TypeScript typechecking
-npm run typecheck
-
-# Run linter
-npm run lint
-```
-
----
-
-## 🚀 Getting Started
+## Getting Started
 
 ### Prerequisites
+
 - Node.js >= 18.0.0
 - npm >= 9.0.0
 
-### Setup
+### Installation
+
+Clone the repository and install workspace dependencies:
+
 ```bash
-# 1. Clone the repository
 git clone git@github.com:Kabe-Innovates/KuruthiThozhan.git
 cd KuruthiThozhan
-
-# 2. Install dependencies (workspace root)
 npm install
-
-# 3. Run test suite
-npm test
 ```
 
----
+## Documentation
 
-## 🗺 Roadmap
+Detailed design documents, state machines, and implementation notes are available in the [`docs/`](./docs) directory:
 
-- [x] **Phase 1: Pure Domain Engine & Property Tests** (Compatibility, vicinity, cooldowns, privacy)
-- [x] **Phase 2: Telegram Bot Adapter & Orchestrator** (Interactive inline keyboards, GPS location support)
-- [ ] **Phase 3: Live Bot Integration** (Telegram BotFather token configuration & polling daemon)
-- [ ] **Phase 4: Slip Photo Verification** (OCR / Lightweight vision validation for hospital requisition slips)
-- [ ] **Phase 5: WhatsApp Cloud API Adapter** (Pre-approved Meta Business templates)
+- [Problem Statement and Vision](./docs/01-problem-statement-and-vision.md)
+- [System Architecture](./docs/02-system-architecture.md)
+- [Conversational Flows and State Machines](./docs/03-conversational-flows.md)
+- [Feasibility and Viability Analysis](./docs/04-feasibility-and-viability.md)
+- [Roadmap and Task Allocation](./docs/05-mini-project-roadmap-and-tasks.md)
 
----
+## License
 
-## 📄 License
-
-This project is licensed under the [MIT License](LICENSE).
+This project is distributed under the [MIT License](LICENSE).
