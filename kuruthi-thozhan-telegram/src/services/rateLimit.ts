@@ -159,7 +159,7 @@ export function donorUnderAlertCap(
 // Legitimacy reporting, suspension, and review-flag (task 11.5, Req 9.4, 9.6)
 // ---------------------------------------------------------------------------
 
-import type { LegitimacyReport, HospitalId, RequestId } from '../domain/entities.js';
+import type { LegitimacyReport, RequestId } from '../domain/entities.js';
 import type { OutboundMessage } from '../adapters/port.js';
 
 /** Rolling window for suspension evaluation: 7 days in milliseconds (Req 9.4). */
