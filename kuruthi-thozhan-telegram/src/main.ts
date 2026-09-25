@@ -9,6 +9,7 @@
 import { TelegramAdapter } from './adapters/telegram.js';
 import { RegistrationService, type RegistrationSession } from './orchestrator/registration.js';
 import type { InboundMessage, OutboundMessage } from './adapters/port.js';
+import { httpsFetch } from './adapters/http.js';
 
 interface TelegramRawUpdate {
   update_id: number;
@@ -74,7 +75,7 @@ export class BotRuntime {
    */
   private async pollOnce(): Promise<void> {
     const url = `https://api.telegram.org/bot${this.token}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=20`;
-    const res = await fetch(url);
+    const res = await httpsFetch(url, { timeoutMs: 35000 });
     if (!res.ok) {
       throw new Error(`Telegram getUpdates failed with status ${res.status}`);
     }
@@ -167,11 +168,33 @@ export class BotRuntime {
   }
 }
 
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 // ---------------------------------------------------------------------------
 // Main Entrypoint
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  // Auto-load .env file if available
+  try {
+    const proc = process as unknown as { loadEnvFile?: (path?: string) => void };
+    if (typeof proc.loadEnvFile === 'function') {
+      const candidates = [
+        resolve(process.cwd(), '.env'),
+        resolve(process.cwd(), 'kuruthi-thozhan-telegram/.env'),
+      ];
+      for (const p of candidates) {
+        if (existsSync(p)) {
+          proc.loadEnvFile(p);
+          break;
+        }
+      }
+    }
+  } catch {
+    // Ignore if already loaded or file missing
+  }
+
   const token = process.env['TELEGRAM_BOT_TOKEN'];
 
   if (!token || token.trim().length === 0) {

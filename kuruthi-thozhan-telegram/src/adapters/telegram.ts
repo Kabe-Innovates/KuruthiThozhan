@@ -21,6 +21,7 @@
 
 import { renderBloodType } from '../domain/bloodType.js';
 import type { MatchTier, Urgency } from '../domain/types.js';
+import { httpsFetch } from './http.js';
 import type {
   AlertFields,
   DeliveryResult,
@@ -232,7 +233,7 @@ function makeDefaultSendFn(
       return { ok: false, error: 'Telegram bot token is not configured' };
     }
     const url = `${apiBaseUrl}/bot${token}/${method}`;
-    const response = await fetch(url, {
+    const response = await httpsFetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
