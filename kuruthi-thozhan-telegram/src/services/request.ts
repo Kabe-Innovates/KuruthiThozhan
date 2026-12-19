@@ -31,7 +31,12 @@ export const MAX_UNITS = 20;
 export const MAX_PENDING_PER_REQUESTER = 3;
 
 const ACTIVE_REQUESTER_STATUSES: ReadonlySet<RequestStatus> =
-  new Set<RequestStatus>(['PENDING_APPROVAL', 'OPEN', 'PARTIALLY_FULFILLED']);
+  new Set<RequestStatus>([
+    'PENDING_APPROVAL',
+    'OPEN',
+    'PARTIALLY_FULFILLED',
+    'STANDBY',
+  ]);
 
 /**
  * Enforce a per-requester cap of active (PENDING_APPROVAL / OPEN /

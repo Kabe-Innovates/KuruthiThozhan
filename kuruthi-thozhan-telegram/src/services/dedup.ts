@@ -28,6 +28,7 @@ const ACTIVE_DEDUP_STATUSES: ReadonlySet<RequestStatus> = new Set<RequestStatus>
   'PENDING_APPROVAL',
   'OPEN',
   'PARTIALLY_FULFILLED',
+  'STANDBY',
 ]);
 
 /** Normalize a patient name / ward string for soft comparison. */

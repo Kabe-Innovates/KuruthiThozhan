@@ -269,7 +269,9 @@ describe('Feature: kuruthi-thozhan, Property 42: Open-request limit', () => {
     return requests.filter(
       (r) =>
         r.hospitalId === hospital.id &&
-        (r.status === 'OPEN' || r.status === 'PARTIALLY_FULFILLED'),
+        (r.status === 'OPEN' ||
+          r.status === 'PARTIALLY_FULFILLED' ||
+          r.status === 'STANDBY'),
     ).length;
   }
 

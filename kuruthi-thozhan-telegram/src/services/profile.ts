@@ -29,8 +29,8 @@ import type { AvailabilityStatus, Platform } from '../domain/types.js';
 import { AVAILABILITY_STATUSES } from '../domain/types.js';
 import type { OutboundMessage } from '../adapters/port.js';
 
-/** Whole-blood cooldown length in days (Req 2.3). */
-export const COOLDOWN_DAYS = 56;
+/** Whole-blood cooldown length in days (India NBTC standard). */
+export const COOLDOWN_DAYS = 90;
 
 /** Milliseconds in one day, used for absolute (UTC) date arithmetic. */
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -39,14 +39,14 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const COOLDOWN_MS = COOLDOWN_DAYS * MS_PER_DAY;
 
 /**
- * The end of a donor's cooldown period: exactly {@link COOLDOWN_DAYS} (56) days
- * after the supplied last-donation date (Req 2.3, Property 10).
+ * The end of a donor's cooldown period: exactly {@link COOLDOWN_DAYS} (90) days
+ * after the supplied last-donation date (India NBTC standard).
  *
  * The time-of-day component of `lastDonationDate` is preserved — the result is
- * the same instant 56 days later. The input is not mutated.
+ * the same instant 90 days later. The input is not mutated.
  *
  * @param lastDonationDate - the date the donor last donated
- * @returns a new {@link Date} that is `lastDonationDate + 56 days`
+ * @returns a new {@link Date} that is `lastDonationDate + 90 days`
  */
 export function computeCooldownEnd(lastDonationDate: Date): Date {
   return new Date(lastDonationDate.getTime() + COOLDOWN_MS);
@@ -56,17 +56,17 @@ export function computeCooldownEnd(lastDonationDate: Date): Date {
  * Whether a candidate last-donation date is acceptable relative to `now`
  * (Req 2.4, Property 11).
  *
- * A date is valid iff it is **not in the future** and **not more than 56 days
+ * A date is valid iff it is **not in the future** and **not more than 90 days
  * in the past**. Both boundaries are inclusive: a date equal to `now` (0 days
- * past) and a date exactly 56 days before `now` are valid, while any future
- * date or a date more than 56 days in the past is invalid.
+ * past) and a date exactly 90 days before `now` are valid, while any future
+ * date or a date more than 90 days in the past is invalid.
  *
  * Invalid `Date` values (e.g. produced from an unparseable string) are
  * rejected.
  *
  * @param date - the candidate last-donation date
  * @param now - the reference "current" instant to validate against
- * @returns `true` iff `date` is within `[now - 56 days, now]` inclusive
+ * @returns `true` iff `date` is within `[now - 90 days, now]` inclusive
  */
 export function validateLastDonationDate(date: Date, now: Date): boolean {
   const t = date.getTime();
@@ -81,7 +81,7 @@ export function validateLastDonationDate(date: Date, now: Date): boolean {
     return false;
   }
 
-  // Not more than 56 days in the past (exactly 56 days is allowed).
+  // Not more than COOLDOWN_DAYS in the past (exactly COOLDOWN_DAYS is allowed).
   if (t < nowMs - COOLDOWN_MS) {
     return false;
   }

@@ -8,7 +8,7 @@
 
 import type Database from 'better-sqlite3';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 const V1_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS chapters (
@@ -229,6 +229,16 @@ function applyV1(db: Database.Database): void {
 
 function applyV2(db: Database.Database): void {
   db.exec(V2_SCHEMA_SQL);
+  db.pragma('user_version = 2');
+}
+
+function applyV3(db: Database.Database): void {
+  const alertCols = db
+    .prepare('PRAGMA table_info(alerts)')
+    .all() as { name: string }[];
+  if (!alertCols.some((c) => c.name === 'donation_confirmed_at')) {
+    db.exec('ALTER TABLE alerts ADD COLUMN donation_confirmed_at TEXT');
+  }
   db.pragma(`user_version = ${CURRENT_SCHEMA_VERSION}`);
 }
 
@@ -248,6 +258,9 @@ export function applyMigrations(db: Database.Database): void {
     }
     if (version < 2) {
       applyV2(db);
+    }
+    if (version < 3) {
+      applyV3(db);
     }
   });
 

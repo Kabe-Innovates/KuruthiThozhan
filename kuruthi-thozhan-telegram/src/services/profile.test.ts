@@ -19,10 +19,10 @@ import type { DonorId, DonorProfile, EncryptedLocation } from '../domain/entitie
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 describe('computeCooldownEnd', () => {
-  it('adds exactly 56 days to the last-donation date', () => {
+  it('adds exactly 90 days to the last-donation date', () => {
     const last = new Date('2024-01-01T00:00:00.000Z');
     const end = computeCooldownEnd(last);
-    expect(end.toISOString()).toBe('2024-02-26T00:00:00.000Z'); // +56 days
+    expect(end.toISOString()).toBe('2024-03-31T00:00:00.000Z'); // +90 days (2024 is leap year)
     expect(end.getTime() - last.getTime()).toBe(COOLDOWN_DAYS * MS_PER_DAY);
   });
 
@@ -40,10 +40,10 @@ describe('computeCooldownEnd', () => {
   });
 
   it('crosses a leap-day boundary correctly', () => {
-    // 2024 is a leap year; Jan 5 + 56 days lands in March.
+    // 2024 is a leap year; Jan 5 + 90 days lands on April 4.
     const last = new Date('2024-01-05T00:00:00.000Z');
     const end = computeCooldownEnd(last);
-    expect(end.toISOString()).toBe('2024-03-01T00:00:00.000Z');
+    expect(end.toISOString()).toBe('2024-04-04T00:00:00.000Z');
   });
 });
 
@@ -69,8 +69,8 @@ describe('validateLastDonationDate', () => {
     expect(validateLastDonationDate(date, now)).toBe(false);
   });
 
-  it('rejects a 57-days-past date', () => {
-    const date = new Date(now.getTime() - 57 * MS_PER_DAY);
+  it('rejects a 91-days-past date', () => {
+    const date = new Date(now.getTime() - (COOLDOWN_DAYS + 1) * MS_PER_DAY);
     expect(validateLastDonationDate(date, now)).toBe(false);
   });
 

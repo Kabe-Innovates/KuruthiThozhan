@@ -455,9 +455,57 @@ export function manualClose(
 }
 
 /**
+ * Pause alerting when accepted donors meet `unitsNeeded` without permanently
+ * locking the request. Pending `SENT` alerts transition to `SUPERSEDED` and
+ * donors receive a standby notice (we will only reach out again if needed).
+ */
+export function onStandby(
+  request: BloodRequest,
+  alerts: readonly Alert[],
+): FulfillmentOutcome {
+  const acceptedCount = alerts.filter(
+    (a) => a.requestId === request.id && a.state === 'ACCEPTED',
+  ).length;
+
+  if (acceptedCount < request.unitsNeeded) {
+    throw new Error(
+      `Cannot move request ${request.id} to standby: insufficient accepted donors ` +
+        `(${acceptedCount} of ${request.unitsNeeded}).`,
+    );
+  }
+
+  const supersededAlerts: Alert[] = [];
+  const notifications: DonorNotification[] = [];
+
+  const updatedAlerts = alerts.map((alert) => {
+    if (alert.requestId !== request.id || alert.state !== 'SENT') {
+      return alert;
+    }
+    const superseded: Alert = { ...alert, state: 'SUPERSEDED' };
+    supersededAlerts.push(superseded);
+    notifications.push({
+      donorId: alert.donorId,
+      message: standbyNotification(),
+    });
+    return superseded;
+  });
+
+  return { alerts: updatedAlerts, supersededAlerts, notifications };
+}
+
+/**
  * Build the "request fulfilled" notification sent to a remaining unresponded
  * donor when a request's required units are met (Req 5.5).
  */
+function standbyNotification(): OutboundMessage {
+  return {
+    title: 'Donor on the way (standby)',
+    body:
+      'A donor has accepted this blood request, so alerts are paused for now. ' +
+      'We will message you only if the requester still needs help. Thank you for being ready!',
+  };
+}
+
 function fulfilledNotification(): OutboundMessage {
   return {
     title: 'Blood request fulfilled',

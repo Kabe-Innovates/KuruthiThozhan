@@ -466,15 +466,17 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
     save(alert) {
       db.prepare(
         `INSERT INTO alerts (
-          id, request_id, donor_id, tier, state, sent_at, eta_minutes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          id, request_id, donor_id, tier, state, sent_at, eta_minutes,
+          donation_confirmed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           request_id = excluded.request_id,
           donor_id = excluded.donor_id,
           tier = excluded.tier,
           state = excluded.state,
           sent_at = excluded.sent_at,
-          eta_minutes = excluded.eta_minutes`,
+          eta_minutes = excluded.eta_minutes,
+          donation_confirmed_at = excluded.donation_confirmed_at`,
       ).run(
         alert.id,
         alert.requestId,
@@ -483,6 +485,7 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
         alert.state,
         alert.sentAt.toISOString(),
         alert.etaMinutes ?? null,
+        toIso(alert.donationConfirmedAt),
       );
     },
     findById(id) {

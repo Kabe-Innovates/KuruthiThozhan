@@ -243,9 +243,11 @@ export interface AlertRow {
   state: string;
   sent_at: string;
   eta_minutes: number | null;
+  donation_confirmed_at: string | null;
 }
 
 export function mapAlert(row: AlertRow): Alert {
+  const donationConfirmedAt = fromIso(row.donation_confirmed_at);
   return {
     id: row.id as AlertId,
     requestId: row.request_id as RequestId,
@@ -254,6 +256,7 @@ export function mapAlert(row: AlertRow): Alert {
     state: row.state as AlertState,
     sentAt: new Date(row.sent_at),
     ...(row.eta_minutes !== null ? { etaMinutes: row.eta_minutes } : {}),
+    ...(donationConfirmedAt !== undefined ? { donationConfirmedAt } : {}),
   };
 }
 

@@ -88,8 +88,8 @@ export interface DonorProfile {
   readonly location: EncryptedLocation;
   readonly status: AvailabilityStatus;
   /**
-   * End of the cooldown period (last donation + 56 days, Req 2.3). Absent when
-   * the donor is not in a cooldown state.
+   * End of the cooldown period (last donation + 90 days, India NBTC standard).
+   * Absent when the donor is not in a cooldown state.
    */
   readonly cooldownEndDate?: Date;
   /** Platform the donor most recently designated as preferred (Req 7.4). */
@@ -188,6 +188,8 @@ export interface Alert {
   readonly sentAt: Date;
   /** Donor-supplied estimated arrival time in minutes; set on accept (Req 5.2). */
   readonly etaMinutes?: number;
+  /** Timestamp when requester/coordinator confirmed the donor actually donated. */
+  readonly donationConfirmedAt?: Date;
 }
 
 /**

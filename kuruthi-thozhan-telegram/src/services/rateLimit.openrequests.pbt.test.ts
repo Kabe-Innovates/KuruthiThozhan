@@ -123,7 +123,9 @@ function oracleOpenCount(
   return requests.filter(
     (r) =>
       r.hospitalId === hospital.id &&
-      (r.status === 'OPEN' || r.status === 'PARTIALLY_FULFILLED'),
+      (r.status === 'OPEN' ||
+        r.status === 'PARTIALLY_FULFILLED' ||
+        r.status === 'STANDBY'),
   ).length;
 }
 
@@ -191,7 +193,9 @@ describe('Feature: kuruthi-thozhan, Property 42: Open-request limit', () => {
           const cleanNoise = noise.filter(
             (r) =>
               r.hospitalId !== hospital.id ||
-              (r.status !== 'OPEN' && r.status !== 'PARTIALLY_FULFILLED'),
+              (r.status !== 'OPEN' &&
+                r.status !== 'PARTIALLY_FULFILLED' &&
+                r.status !== 'STANDBY'),
           );
 
           const nine = [...cleanNoise, ...openRequestsFor(hospital.id, 9)];

@@ -34,12 +34,16 @@ Complete end-to-end conversational blood dispatch system tested live across mult
 - **Test coverage:** Added focused unit tests for `dedup`, `request`, `requestFlow`, `seed`, `sqlite`, `outboxWorker`, and expanded `whatsapp` adapter coverage.
 - **Production build & CI:** Added `kuruthi-thozhan-telegram/tsconfig.build.json` to exclude `*.test.ts` and `vitest.config.ts` from `dist/`, added root `format` / `format:check` workspace scripts, and added GitHub Actions CI (`.github/workflows/ci.yml`) running `typecheck`, `build`, and `test` on Node 22.
 
-## Open Design Items (v1.1)
+### v1.1 — `STANDBY` Lifecycle & 90-Day Cooldown (India NBTC)
+- Added `STANDBY` request status so accepting pauses new alerts instead of locking `FULFILLED`, with requester check-in pings (`ETA + 30 min`, or `1h` without ETA) and 24-hour auto-expiry.
+- Added `alerts.donation_confirmed_at` (SQLite schema v3, `PRAGMA user_version = 3`) for idempotent donation confirmation and confirmed-unit counting.
+- Updated whole-blood donor cooldown default from `56` to **`90` days** (India NBTC standard).
+- Kept `src/services/hospitalVerification.ts` parked for Phase 2 external hospital onboarding (no open public e-RaktKosh API).
 
-1. **`STANDBY` vs immediate `FULFILLED` auto-lock on screening deferral:** Donors who accept can still be deferred during hospital screening (low Hb, recent illness, cross-match). Decide whether `accepted >= unitsNeeded` transitions to `STANDBY` (pausing new alerts while automatically reopening on deferral/cancellation) and locks permanently only on `/close` or confirmed donations reaching `unitsNeeded`.
-2. **Finalized `Confirm Donation` UX:** Decide between hospital/coordinator confirmation vs dual donor+requester confirmation before v1.1 rollout.
-3. **`hospitalVerification.ts` wiring decision:** Decide whether to wire the standalone `hospitalVerification.ts` service into the live hospital onboarding/verification flow or archive it.
-4. **Configurable rate-limit env var:** Expose `MAX_ALERTS_PER_24H` (default `3`) if needed during QA testing.
+## Open Design Items (v1.1+)
+
+1. **`hospitalVerification.ts` wiring decision:** Deferred until Phase 2 external hospital onboarding.
+2. **Configurable rate-limit env var:** Expose `MAX_ALERTS_PER_24H` (default `3`) if needed during QA testing.
 
 ## Phase 2 — WhatsApp Rollout (Campus & College Hospital First)
 

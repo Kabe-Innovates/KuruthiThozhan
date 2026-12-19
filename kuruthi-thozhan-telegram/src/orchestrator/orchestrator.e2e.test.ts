@@ -257,9 +257,9 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     const donor2Alert = h.sent.find((s) => s.recipient === 'd-bpos-2' && s.msg.alert !== undefined)!;
     const acceptPayload2 = donor2Alert.msg.actions!.find((a) => a.kind === 'accept')!.payload;
 
-    // Donor 1 accepts -> sees requester contact, sends ETA -> consents to share phone.
+    // Donor 1 accepts -> pauses alerts in STANDBY, sees requester contact, sends ETA -> consents to share phone.
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-bpos-1', kind: 'action', actionPayload: acceptPayload1, timestamp: h.getNow() });
-    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
+    expect(h.storage.requests.findById(req.id)?.status).toBe('STANDBY');
     const acceptMsg1 = h.sent.find((s) => s.recipient === 'd-bpos-1' && s.msg.title === 'Thank you for accepting!');
     expect(acceptMsg1?.msg.body).toContain('+919888877777');
 
@@ -279,12 +279,18 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     const donor1RecordBefore = h.storage.donors.findByPlatformAccount('TELEGRAM', 'd-bpos-1')!;
     expect(donor1RecordBefore.status).toBe('available');
 
-    // Requester taps "Confirm Donation" -> starts 56-day cooldown and notifies donor.
+    // Requester taps "Donor donated" -> starts 90-day cooldown, marks FULFILLED, and notifies donor.
     const confirmPayload = etaMsg!.msg.actions!.find((a) => a.payload.startsWith('donate_confirm:'))!.payload;
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: confirmPayload, timestamp: h.getNow() });
     const donor1RecordAfter = h.storage.donors.findByPlatformAccount('TELEGRAM', 'd-bpos-1')!;
     expect(donor1RecordAfter.status).toBe('cooldown');
     expect(donor1RecordAfter.cooldownEndDate).toBeDefined();
+    const diffDays = Math.round(
+      (donor1RecordAfter.cooldownEndDate!.getTime() - h.getNow().getTime()) /
+        (24 * 60 * 60 * 1000),
+    );
+    expect(diffDays).toBe(90);
+    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
     expect(h.sent.some((s) => s.recipient === 'd-bpos-1' && s.msg.title === 'Thank you for donating!')).toBe(true);
 
     // Donor 2 taps Accept late -> gets already fulfilled reply.
@@ -536,7 +542,7 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     const acceptPayload = alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload;
 
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-skip-1', kind: 'action', actionPayload: acceptPayload, timestamp: h.getNow() });
-    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
+    expect(h.storage.requests.findById(req.id)?.status).toBe('STANDBY');
 
     // Requester marks "Not donated".
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_skip:${req.id}:${donor1.id}`, timestamp: h.getNow() });
@@ -611,7 +617,7 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     const req = h.storage.requests.listAll()[0]!;
     const alert1 = h.sent.find((s) => s.recipient === 'd-del-1' && s.msg.alert !== undefined)!;
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'action', actionPayload: alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload, timestamp: h.getNow() });
-    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
+    expect(h.storage.requests.findById(req.id)?.status).toBe('STANDBY');
 
     h.sent.length = 0;
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'text', text: '/delete', timestamp: h.getNow() });
@@ -790,5 +796,50 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     expect(
       h.sent.filter((s) => s.recipient === 'coord-1' && s.msg.title === '1-hour progress update'),
     ).toHaveLength(0);
+  });
+
+  it('sends STANDBY follow-up check-in after ETA + 30m, supports reopen:, and auto-expires after 24h', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-sb-1', '+919000000801', 'O+', 13.083, 80.271);
+    await h.registerDonor('TELEGRAM', 'd-sb-2', '+919000000802', 'O+', 13.084, 80.272);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:O_POS', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:critical', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 8 SB', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    const alert1 = h.sent.find((s) => s.recipient === 'd-sb-1' && s.msg.alert !== undefined)!;
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-sb-1', kind: 'action', actionPayload: alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-sb-1', kind: 'text', text: '20', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-sb-1', kind: 'text', text: 'Keep private', timestamp: h.getNow() });
+    expect(h.storage.requests.findById(req.id)?.status).toBe('STANDBY');
+
+    // Before ETA (20m) + 30m = 50m -> no follow-up yet.
+    h.advanceMinutes(40);
+    h.sent.length = 0;
+    await h.orchestrator.runMaintenanceTick(h.getNow());
+    expect(h.sent.some((s) => s.recipient === 'coord-1' && s.msg.title === 'Still need blood?')).toBe(false);
+
+    // At 55m -> single STANDBY check-in fires.
+    h.advanceMinutes(15);
+    await h.orchestrator.runMaintenanceTick(h.getNow());
+    expect(h.sent.filter((s) => s.recipient === 'coord-1' && s.msg.title === 'Still need blood?')).toHaveLength(1);
+
+    // Reopen moves STANDBY -> OPEN cleanly.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `reopen:${req.id}`, timestamp: h.getNow() });
+    expect(h.storage.requests.findById(req.id)?.status).toBe('OPEN');
+
+    // After 24h silent -> auto-expires to EXPIRED.
+    h.advanceDays(1);
+    await h.orchestrator.runMaintenanceTick(h.getNow());
+    expect(h.storage.requests.findById(req.id)?.status).toBe('EXPIRED');
   });
 });

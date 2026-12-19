@@ -8,7 +8,7 @@ All flows run through `ConversationOrchestrator` (`src/orchestrator/orchestrator
 | :--- | :--- | :--- |
 | `/start [chapter]` | Anyone | Onboard as a donor (optional chapter deep-link) or view update options if already registered. |
 | `/request` (alias `/emergency`) | Anyone | Start a guided emergency blood request. |
-| `/status` | Donor | Set `available` or start a cooldown (`7`, `30`, `56 (donated)`, `90` days, or custom `1–90` days). |
+| `/status` | Donor | Set `available` or start a cooldown (`7`, `30`, `60`, `90 (donated)` days, or custom `1–90` days). |
 | `/profile` | Donor | View profile summary and update blood type, GPS location, or availability. |
 | `/close` | Requester / Coordinator | Close an active request and notify accepted donors. |
 | `/stats` | Anyone / Coordinator | Show live SQLite registry metrics (chapter-scoped for chapter coordinators). |
@@ -56,7 +56,7 @@ Already-registered accounts route directly to update options. Registering from a
   - **`Accept`**: displays hospital name, address, and dialable requester contact; prompts **ETA (minutes)**; then prompts **contact-share consent** (`📱 Share my phone number` / `🔒 Keep private`). Does **not** start cooldown automatically.
   - **`Decline`**: records decline; donor stays eligible.
   - **`Report not legitimate`**: records legitimacy report (`3` in 30d = review flag, `5` distinct donors in 7d = auto-suspend hospital).
-  - **`Set cooldown (max 3 months)`**: declines the alert and offers `7`, `30`, `56 (donated)`, `90` days, or custom `1–90` days (no permanent `unavailable` toggle; auto-resets to `available`).
-- **Donation confirmation:** the requester's **"Donor en route"** notification includes **`🩸 Confirm Donation`** (starts 56-day cooldown and notifies donor) and **`Not donated`** (keeps donor `available`).
-- **Auto-lock & expiry:** reaching `accepted >= unitsNeeded` transitions the request to `FULFILLED` and notifies unresponded donors. Unanswered alerts expire after **15 minutes**. Late taps receive an already-fulfilled/closed reply.
+  - **`Set cooldown (max 3 months)`**: declines the alert and offers `7`, `30`, `60`, `90 (donated)` days, or custom `1–90` days (no permanent `unavailable` toggle; auto-resets to `available`).
+- **Donation confirmation & `STANDBY`:** when `accepted >= unitsNeeded`, the request enters `STANDBY` (pauses alerts instead of locking `FULFILLED`) and notifies unresponded donors. The requester's **"Donor en route"** notification includes **`🩸 Donor donated`** (starts 90-day India NBTC cooldown; marks `FULFILLED` once confirmed = `unitsNeeded`), **`🔄 Not donated / Still need`** (reopens `STANDBY → OPEN`/`PARTIALLY_FULFILLED` and re-dispatches), and **`✅ Arranged — Close`**.
+- **Follow-up & auto-expiry:** silent `STANDBY` requests ping the requester at `ETA + 30 min` (or `1h` if no ETA) with `Reopen` / `Close` buttons. Unanswered alerts expire after **15 minutes**; silent non-terminal requests auto-expire after **24 hours**. Late taps receive an already-fulfilled/closed reply.
 - **Escalation:** unfulfilled requests emit a **1-hour** progress update and a **2-hour** escalation notice.

@@ -362,7 +362,8 @@ export function history(
     if (
       req.status === 'PENDING_APPROVAL' ||
       req.status === 'OPEN' ||
-      req.status === 'PARTIALLY_FULFILLED'
+      req.status === 'PARTIALLY_FULFILLED' ||
+      req.status === 'STANDBY'
     ) {
       return true;
     }

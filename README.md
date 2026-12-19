@@ -92,7 +92,7 @@ Verified coordinators dispatch immediately (unless flagged as a duplicate). Publ
 - **Tiered Matching:** `EXACT` match within `10 km` first; `COMPATIBLE` tier opens after 15 minutes; radius expands `+5 km` up to `50 km`.
 - **Safeguards:** Max **3 alerts / donor / 24h** (skip counts shown in dispatch replies); requesters are excluded from self-alerts.
 - **Donor Actions:** `Accept` (ETA + optional phone-share consent), `Decline`, `Report not legitimate`, or `Set cooldown (1–90 days)`.
-- **Donation Confirmation:** Requesters/coordinators tap `Confirm Donation` (starts 56-day cooldown) or `Not donated` (keeps donor available).
+- **Donation Confirmation & `STANDBY`:** Accepting moves filled requests to `STANDBY` (pauses alerts, does not lock `FULFILLED`). Requesters/coordinators tap `Donor donated` (starts 90-day India NBTC cooldown), `Not donated / Still need` (reopens and re-dispatches), or `Arranged — Close`. Silent `STANDBY` requests ping the requester at `ETA + 30 min` (or `1h` without ETA) and auto-expire after 24h.
 - **Maintenance Loop:** Handles 15-minute alert/session expiry, tier/radius expansion, cooldown auto-resets, 1h/2h escalations, and 90-day interaction purge.
 
 ---
@@ -103,7 +103,7 @@ Verified coordinators dispatch immediately (unless flagged as a duplicate). Publ
 | :--- | :--- | :--- |
 | `/start [chapter]` | All | Register as a donor (optional chapter deep-link) or update existing account |
 | `/request` / `/emergency` | All | Raise a guided emergency blood request |
-| `/status` | Donor | Set `available` or start a bounded cooldown (`7`, `30`, `56`, `90`, or `1–90` days) |
+| `/status` | Donor | Set `available` or start a bounded cooldown (`7`, `30`, `60`, `90 (donated)`, or `1–90` days) |
 | `/profile` | Donor | View profile and update blood type, GPS location, or availability |
 | `/close` | Requester / Coordinator | Close an active request and notify accepted donors |
 | `/stats` | All / Coordinator | Live registry statistics (chapter-scoped for chapter coordinators) |
@@ -166,7 +166,7 @@ npm run build --workspace=kuruthi-thozhan-telegram
 npm test --workspace=kuruthi-thozhan-telegram
 ```
 
-All **32 test files (295 tests)** pass, covering unit tests, `fast-check` property-based tests (compatibility, vicinity, cooldowns, encryption, rate limits, alert lifecycle), and end-to-end orchestrator flows.
+All **38 test files (382 tests)** pass, covering unit tests, `fast-check` property-based tests (compatibility, vicinity, cooldowns, encryption, rate limits, alert lifecycle), and end-to-end orchestrator flows.
 
 ---
 
@@ -206,7 +206,7 @@ KuruthiThozhan/
 ## Roadmap
 
 - **v1.0.0 (Released):** Telegram MVP with SQLite persistence, GPS-only matching, approval workflow, anti-spam controls, and consent-first contact exchange.
-- **v1.1 (Planned):** `STANDBY` state (pause instead of auto-lock until confirmed donation or `/close` to handle screening deferrals) and finalized donation confirmation UX.
+- **v1.1 (Current):** `STANDBY` lifecycle with requester check-ins, 24h auto-expiry, schema v3 (`alerts.donation_confirmed_at`), and 90-day whole-blood cooldown (India NBTC).
 - **Phase 2 (WhatsApp):** Webhook integration, native `location_request_message`, approved Meta templates, campus/college hospital rollout first, and optional PostgreSQL adapter behind `src/storage/repositories.ts`.
 
 ---

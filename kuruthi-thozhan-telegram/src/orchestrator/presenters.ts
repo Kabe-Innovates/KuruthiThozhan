@@ -124,14 +124,10 @@ export function buildCooldownButtonsMessage(
     actions: [
       { kind: 'generic', label: '7 days', payload: 'status:days:7' },
       { kind: 'generic', label: '30 days', payload: 'status:days:30' },
+      { kind: 'generic', label: '60 days', payload: 'status:days:60' },
       {
         kind: 'generic',
-        label: '56 days (donated)',
-        payload: 'status:days:56',
-      },
-      {
-        kind: 'generic',
-        label: '90 days (3 months)',
+        label: '90 days (donated)',
         payload: 'status:days:90',
       },
       {
@@ -154,14 +150,10 @@ export function buildStatusMenuMessage(donor: DonorProfile): OutboundMessage {
     { kind: 'generic', label: 'Available now', payload: 'status:available' },
     { kind: 'generic', label: 'Cooldown: 7 days', payload: 'status:days:7' },
     { kind: 'generic', label: 'Cooldown: 30 days', payload: 'status:days:30' },
+    { kind: 'generic', label: 'Cooldown: 60 days', payload: 'status:days:60' },
     {
       kind: 'generic',
-      label: 'Cooldown: 56 days (donated)',
-      payload: 'status:days:56',
-    },
-    {
-      kind: 'generic',
-      label: 'Cooldown: 90 days (3 months)',
+      label: 'Cooldown: 90 days (donated)',
       payload: 'status:days:90',
     },
     {
@@ -319,5 +311,30 @@ export function buildEscalationMessage(
         ? ' Our coordinators have been alerted. If you still need blood urgently, please coordinate directly with the hospital blood bank as well.'
         : ' We are continuing to search for matching donors.'),
     actions,
+  };
+}
+
+export function buildStandbyFollowupMessage(
+  request: BloodRequest,
+  hospitalName = 'the hospital',
+): OutboundMessage {
+  return {
+    title: 'Still need blood?',
+    body:
+      `Request ${request.id} (${renderBloodType(request.bloodType)}, ${request.unitsNeeded} unit(s) at ${hospitalName}) ` +
+      'is currently on STANDBY with alerts paused.\n\n' +
+      'Did you receive the blood, or should we alert more donors?',
+    actions: [
+      {
+        kind: 'generic',
+        label: '🔄 Still need — alert more donors',
+        payload: `reopen:${request.id}`,
+      },
+      {
+        kind: 'generic',
+        label: '✅ Arranged — Close',
+        payload: `close:${request.id}`,
+      },
+    ],
   };
 }

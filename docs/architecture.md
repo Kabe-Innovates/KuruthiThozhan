@@ -73,7 +73,7 @@ kuruthi-thozhan-telegram/
     ├── services/               # Dedup, request validation, alert broadcast/lifecycle, outboxWorker,
     │                           # privacy, identity, profile/cooldowns, rate limits, tracking, delivery
     ├── orchestrator/           # helpers, presenters, registration, requestFlow, central orchestrator
-    └── storage/                # SQLite adapter, sqlite/{schema,mappers}.ts (v2 migrations), seed loader
+    └── storage/                # SQLite adapter, sqlite/{schema,mappers}.ts (v3 migrations), seed loader
 ```
 
 ## SQLite Persistence Schema
@@ -88,12 +88,12 @@ The SQLite adapter (`src/storage/sqlite.ts`) uses WAL mode and foreign keys. Sch
 | `chapters` | Optional institutional units (e.g., college NSS/NCC) for deep-link onboarding and coordinator `/stats` scoping. |
 | `coordinators` | Active verified coordinators by `(platform, platform_id)` who can raise requests directly and approve/reject public requests. |
 | `blood_requests` | Requests including hospital location, mandatory requester GPS pin, `requester_contact`, internal `patient_ref`, optional `slip_photo_file_id`, `flagged_reason`, `tier_stage`, and `last_dispatched_at`. |
-| `alerts` | Per-`(request_id, donor_id)` alert lifecycle (`SENT`, `ACCEPTED`, `DECLINED`, `EXPIRED`, `SUPERSEDED`) and `eta_minutes`. |
+| `alerts` | Per-`(request_id, donor_id)` alert lifecycle (`SENT`, `ACCEPTED`, `DECLINED`, `EXPIRED`, `SUPERSEDED`), `eta_minutes`, and `donation_confirmed_at`. |
 | `interactions` | Audit log for the 90-day retention purge (`ALERT_SENT`, `ACCEPTED`, `DECLINED`, `EXPIRED`). |
 | `legitimacy_reports` | Distinct-donor reports driving 30-day review flags (3 reports) and 7-day auto-suspension (5 distinct donors), with partial unique dedup index. |
 | `bot_state` | Durable runtime state (e.g., `telegram:last_update_id` polling offset). |
 | `sessions` | Durable multi-step conversation FSM sessions (survive restarts; evicted by TTL and `MAX_SESSIONS`). |
-| `request_escalations` | Sent 1h/2h escalation markers per request (prevents duplicate notices after restart). |
+| `request_escalations` | Sent 1h/2h escalation and `STANDBY` follow-up markers per request (prevents duplicate notices after restart). |
 | `outbox` | Persistent delivery queue drained asynchronously by `OutboxWorker` (exponential backoff, HTTP 429 `retry_after`, permanent error termination). |
 
 ## Privacy and Security Design

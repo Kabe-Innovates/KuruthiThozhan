@@ -4,9 +4,9 @@ Conversational Emergency Blood Donation Dispatch System. TypeScript hexagonal ar
 
 ## Current Status (as of 2026-12-19)
 
-- **Branch / Release:** `main` (tag `v1.0.0` at `ef61811`; 15 local commits ahead of `origin/main` covering Audit Phases A, B, and C — push pending).
+- **Branch / Release:** `main` (tag `v1.0.0` at `ef61811`; Audit Phases A–C pushed to `origin/main` at `bcb60a2`; `STANDBY` + 90-day cooldown ready to push).
 - **Runtime:** Node.js `>= 22.0.0` (required by `better-sqlite3@13.2.0` and `process.loadEnvFile`).
-- **Verification:** `typecheck`, `build` (`tsc -p tsconfig.build.json`, `0` `*.test.js` in `dist/`), and **38/38 test files (381 tests)** pass.
+- **Verification:** `typecheck`, `build` (`tsc -p tsconfig.build.json`, `0` `*.test.js` in `dist/`), and **38/38 test files (382 tests)** pass.
 - **CI:** `.github/workflows/ci.yml` runs `typecheck`, `build`, and `test` on Node 22.
 - **Archived legacy files:** Old pre-v1 docs and `.kiro/` live outside the repo at `/home/kabe/KuruthiThozhan-archive/`.
 
@@ -28,11 +28,12 @@ kuruthi-thozhan-telegram/
     └── storage/                # sqlite.ts + sqlite/{schema,mappers}.ts (v2 migrations), seed.ts
 ```
 
-## SQLite Schema (v2, `PRAGMA user_version = 2`)
+## SQLite Schema (v3, `PRAGMA user_version = 3`)
 
 WAL mode, `foreign_keys = ON`, `busy_timeout = 5000`.
 - Baseline (v1): `chapters`, `hospitals`, `coordinators`, `donors`, `platform_accounts`, `blood_requests`, `alerts`, `interactions`, `legitimacy_reports`, `bot_state` (persists `telegram:last_update_id`).
-- Phase B (v2): `sessions` (durable FSM state, TTL + `MAX_SESSIONS = 5000`), `request_escalations` (prevents duplicate 1h/2h notices after restart), `outbox` (persistent delivery queue drained by `OutboxWorker`).
+- Phase B (v2): `sessions` (durable FSM state, TTL + `MAX_SESSIONS = 5000`), `request_escalations` (prevents duplicate 1h/2h notices and `STANDBY` follow-ups after restart), `outbox` (persistent delivery queue drained by `OutboxWorker`).
+- v1.1 (v3): `alerts.donation_confirmed_at` (durable idempotency + confirmed-unit count for `STANDBY` → `FULFILLED`).
 
 ## Locked Product Decisions & Invariants
 
@@ -40,7 +41,7 @@ Do NOT regress these without explicit user approval:
 - **GPS-only locations:** `/start`, `/profile`, and `/request` require a shared GPS pin (`lat ∈ [-90, 90]`, `lng ∈ [-180, 180]`). Plain text / geocoding is intentionally rejected.
 - **Cooldown-only availability:** Donor UX offers `available` or bounded cooldown (`1–90` days, max 3 months, no reason stored, auto-resets). No permanent `unavailable` toggle in UI.
 - **Trust & approval:** Verified coordinators dispatch directly (unless flagged as duplicate). Public requests require coordinator approval with optional slip photo, `📞 Call / WhatsApp` link (`https://wa.me/...`), dialable `+91...` text (Telegram forbids `tel:` inline URLs), 24h patient soft-dedup, and 200 m active non-hospital spam clustering.
-- **Donation confirmation:** Accepting an alert does **not** start the 56-day cooldown. Only `Confirm Donation` by the requester/coordinator starts it; `Not donated` (`donate_skip`) transitions the alert out of `ACCEPTED`, reopens the request, and re-dispatches.
+- **Donation confirmation & `STANDBY`:** KuruthiThozhan is a real-time information dispatcher/connector (not a medical record system; e-RaktKosh has no open public API). When `accepted >= unitsNeeded`, the request enters `STANDBY` (pauses alerts, does **not** lock `FULFILLED`). Accepting does **not** start the **90-day** (India NBTC) whole-blood cooldown. The requester receives **`Donor donated`** (starts 90-day cooldown; marks `FULFILLED` once confirmed = `unitsNeeded`), **`Not donated / Still need`** (`donate_skip` moves alert to `DECLINED`, reopens `STANDBY → OPEN`, re-dispatches), and **`Arranged — Close`**. Silent `STANDBY` requests ping the requester at `ETA + 30 min` (or 1h if no ETA) and auto-expire after 24h.
 - **Dispatch safeguards:** `EXACT` match within `10 km` first; `COMPATIBLE` after 15 min; radius expands `+5 km` up to `50 km`. Max `3` alerts/donor/24h (skip count reported). Requesters are excluded from self-alerts.
 - **Contact consent:** Donor phone is never stored in plaintext (only E.164-normalized `HMAC-SHA256` with `PHONE_HASH_SALT`). After ETA, donors explicitly consent to share their phone transiently or keep it private.
 - **Security invariants:**
@@ -64,12 +65,9 @@ npm run start --workspace=kuruthi-thozhan-telegram
 
 ## Open Items (Do Next)
 
-- **Push:** 15 local commits (Phases A, B, C) are ready to push to `origin/main`.
-- **v1.1 product decisions:**
-  - Adopt `STANDBY` state (pause alerts on `Accept` instead of auto-locking `FULFILLED`, auto-reopen on screening deferral / `Not donated`, lock permanently only on `/close` or confirmed donations = `unitsNeeded`).
-  - Finalize `Confirm Donation` UX.
-  - Decide whether to wire `src/services/hospitalVerification.ts` (currently unused) or defer to Phase 2.
-  - Optional `MAX_ALERTS_PER_24H` env var for QA testing.
+- **Push:** Local `STANDBY` + 90-day cooldown commit is ready to push to `origin/main`.
+- **Parked:** `src/services/hospitalVerification.ts` (424L) is intentionally kept as-is for Phase 2 external hospital onboarding.
+- **Optional:** `MAX_ALERTS_PER_24H` env var for QA testing.
 - **Phase 2 (WhatsApp):** Expose HTTP webhook calling `verifyWebhookSignature` + `parseInboundBatch` + `ConversationOrchestrator.handle`; add Meta pre-approved templates; optionally add PostgreSQL adapter behind `src/ports/storage.ts`.
 - **Tooling cleanup:** Run Prettier formatting pass and upgrade `vitest` / `eslint` v9+ to clear dev-dependency advisories (0 runtime advisories).
 

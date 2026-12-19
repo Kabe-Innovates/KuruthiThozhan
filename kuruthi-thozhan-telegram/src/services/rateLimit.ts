@@ -44,6 +44,7 @@ const ALERT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const OPEN_REQUEST_STATUSES: ReadonlySet<RequestStatus> = new Set<RequestStatus>([
   'OPEN',
   'PARTIALLY_FULFILLED',
+  'STANDBY',
 ]);
 
 /**

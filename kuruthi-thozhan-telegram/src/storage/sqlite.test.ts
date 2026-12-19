@@ -45,18 +45,18 @@ describe('SQLite storage', () => {
   });
 
   describe('schema migrations', () => {
-    it('migrates a fresh database to CURRENT_SCHEMA_VERSION (2) idempotently', () => {
+    it('migrates a fresh database to CURRENT_SCHEMA_VERSION (3) idempotently', () => {
       const db = new Database(':memory:');
       rawDbs.push(db);
 
       expect(db.pragma('user_version', { simple: true })).toBe(0);
       applyMigrations(db);
-      expect(CURRENT_SCHEMA_VERSION).toBe(2);
-      expect(db.pragma('user_version', { simple: true })).toBe(2);
+      expect(CURRENT_SCHEMA_VERSION).toBe(3);
+      expect(db.pragma('user_version', { simple: true })).toBe(3);
 
       // Re-running is a no-op
       applyMigrations(db);
-      expect(db.pragma('user_version', { simple: true })).toBe(2);
+      expect(db.pragma('user_version', { simple: true })).toBe(3);
 
       const tables = (
         db
@@ -142,7 +142,7 @@ describe('SQLite storage', () => {
 
       expect(db.pragma('user_version', { simple: true })).toBe(0);
       applyMigrations(db);
-      expect(db.pragma('user_version', { simple: true })).toBe(2);
+      expect(db.pragma('user_version', { simple: true })).toBe(3);
 
       const cols = (
         db.prepare('PRAGMA table_info(blood_requests)').all() as { name: string }[]
