@@ -13,11 +13,13 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { httpsFetch } from './adapters/http.js';
-import type { PlatformAdapter } from './adapters/port.js';
+import type { PlatformAdapter } from './ports/messaging.js';
+import type { OutboxRepository } from './ports/storage.js';
 import { TelegramAdapter } from './adapters/telegram.js';
 import type { Location } from './domain/entities.js';
 import type { Platform } from './domain/types.js';
 import { ConversationOrchestrator } from './orchestrator/orchestrator.js';
+import { OutboxWorker } from './services/outboxWorker.js';
 import { InMemoryKeyProvider } from './services/privacy.js';
 import type { BotStateRepository } from './storage/repositories.js';
 import { loadCoordinatorsFromEnv, loadSeedFile } from './storage/seed.js';
@@ -46,6 +48,7 @@ class TelegramHttpError extends Error {
 }
 
 const MAINTENANCE_INTERVAL_MS = 30_000;
+const OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const INITIAL_BACKOFF_MS = 3_000;
 const MAX_BACKOFF_MS = 30_000;
 const KEY_REF = 'env-primary-v1';
@@ -135,6 +138,8 @@ export class BotRuntime {
   private readonly token: string;
   private readonly adapter: TelegramAdapter;
   private readonly orchestrator: ConversationOrchestrator;
+  private readonly outbox: OutboxRepository;
+  private readonly outboxWorker: OutboxWorker;
   private readonly botState: BotStateRepository;
   private readonly closeStorage: () => void;
   private isRunning = false;
@@ -161,6 +166,7 @@ export class BotRuntime {
     }
     const storage = openSqliteStorage(options.dbPath);
     this.botState = storage.botState;
+    this.outbox = storage.outbox;
     this.closeStorage = () => storage.close();
 
     const storedOffset = this.botState.get(LAST_UPDATE_ID_KEY);
@@ -193,6 +199,18 @@ export class BotRuntime {
       keyRef: KEY_REF,
       phoneHashSalt,
       resolveLocation: makeSeedLocationResolver(hospitals, chapters),
+      useOutbox: true,
+    });
+
+    this.outboxWorker = new OutboxWorker({
+      outbox: storage.outbox,
+      adapters,
+      onError: (err) => {
+        console.error(
+          '[KuruthiThozhan] Outbox worker error:',
+          redactBotToken(err instanceof Error ? err.message : String(err)),
+        );
+      },
     });
   }
 
@@ -209,8 +227,12 @@ export class BotRuntime {
       if (this.tickPromise !== undefined) {
         return;
       }
-      this.tickPromise = this.orchestrator
-        .runMaintenanceTick()
+      this.tickPromise = (async () => {
+        await this.orchestrator.runMaintenanceTick();
+        this.outbox.purgeCompletedOlderThan(
+          new Date(Date.now() - OUTBOX_RETENTION_MS),
+        );
+      })()
         .catch((err) => {
           console.error(
             '[KuruthiThozhan] Maintenance tick error:',
@@ -221,6 +243,8 @@ export class BotRuntime {
           this.tickPromise = undefined;
         });
     }, MAINTENANCE_INTERVAL_MS);
+
+    this.outboxWorker.start();
 
     while (this.isRunning) {
       try {
@@ -261,6 +285,7 @@ export class BotRuntime {
     if (this.tickPromise !== undefined) {
       await this.tickPromise;
     }
+    await this.outboxWorker.stop();
     this.closeStorage();
     console.log('[KuruthiThozhan] Bot runtime stopped gracefully.');
   }
