@@ -421,4 +421,253 @@ describe('ConversationOrchestrator end-to-end flows', () => {
     await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'tg-gps', kind: 'text', text: 'Chennai', timestamp: h.getNow() });
     expect(h.sent.at(-1)?.msg.body.toLowerCase()).toContain('gps pin is required');
   });
+
+  it('blocks IDOR on donor alert actions (spoofed donorId in accept/report)', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-victim', '+919000000101', 'B+', 13.083, 80.271);
+    await h.registerDonor('TELEGRAM', 'd-attacker', '+919000000102', 'O+', 13.083, 80.271);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:B_POS', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:critical', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 1 Test', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const victimAlert = h.sent.find((s) => s.recipient === 'd-victim' && s.msg.alert !== undefined)!;
+    const victimAcceptPayload = victimAlert.msg.actions!.find((a) => a.kind === 'accept')!.payload;
+    const victimReportPayload = victimAlert.msg.actions!.find((a) => a.kind === 'report')!.payload;
+
+    // Attacker tries to accept and report using victim's callback payload.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-attacker', kind: 'action', actionPayload: victimAcceptPayload, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-attacker', kind: 'action', actionPayload: victimReportPayload, timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    expect(req.status).toBe('OPEN');
+    expect(h.storage.reports.listAll()).toHaveLength(0);
+    expect(h.storage.alerts.listByRequest(req.id)[0]!.state).toBe('SENT');
+  });
+
+  it('rejects spoofed forwarded contact cards (contactSelfVerified: false)', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'tg-spoof', kind: 'text', text: '/start', timestamp: h.getNow() });
+    h.sent.length = 0;
+    await h.orchestrator.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-spoof',
+      kind: 'contact',
+      contactPhone: '+919999988888',
+      contactSelfVerified: false,
+      timestamp: h.getNow(),
+    });
+    expect(h.sent.at(-1)?.msg.body).toContain('forwarded contacts are not allowed');
+    expect(h.storage.donors.listAll()).toHaveLength(0);
+  });
+
+  it('handles double-tap Accept, Decline, and Close without throwing', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-dt-1', '+919000000201', 'A+', 13.083, 80.271);
+    await h.registerDonor('TELEGRAM', 'd-dt-2', '+919000000202', 'A+', 13.084, 80.272);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:A_POS', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:2', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:urgent', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 2 DT', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    const a1 = h.sent.find((s) => s.recipient === 'd-dt-1' && s.msg.alert !== undefined)!;
+    const accept1 = a1.msg.actions!.find((a) => a.kind === 'accept')!.payload;
+    const a2 = h.sent.find((s) => s.recipient === 'd-dt-2' && s.msg.alert !== undefined)!;
+    const decline2 = a2.msg.actions!.find((a) => a.kind === 'decline')!.payload;
+
+    // Accept twice -> second call replies politely and does not throw.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-dt-1', kind: 'action', actionPayload: accept1, timestamp: h.getNow() });
+    const acceptMsg = h.sent.find((s) => s.recipient === 'd-dt-1' && s.msg.title === 'Thank you for accepting!')!;
+    expect(acceptMsg.msg.body).toContain('google.com/maps');
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-dt-1', kind: 'action', actionPayload: accept1, timestamp: h.getNow() });
+    expect(h.sent.filter((s) => s.recipient === 'd-dt-1').at(-1)?.msg.body.toLowerCase()).toContain('already accepted');
+
+    // Decline twice -> does not throw.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-dt-2', kind: 'action', actionPayload: decline2, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-dt-2', kind: 'action', actionPayload: decline2, timestamp: h.getNow() });
+    expect(h.sent.filter((s) => s.recipient === 'd-dt-2').at(-1)?.msg.body.toLowerCase()).toContain('already declined');
+
+    // Close twice -> does not throw.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `close:${req.id}`, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `close:${req.id}`, timestamp: h.getNow() });
+    expect(h.sent.filter((s) => s.recipient === 'coord-1').at(-1)?.msg.body.toLowerCase()).toContain('already closed');
+  });
+
+  it('donate_skip transitions alert out of ACCEPTED, reopens request, and triggers replacement wave', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-skip-1', '+919000000301', 'AB+', 13.083, 80.271);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:AB_POS', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:critical', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 4 Skip', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    const donor1 = h.storage.donors.findByPlatformAccount('TELEGRAM', 'd-skip-1')!;
+    const alert1 = h.sent.find((s) => s.recipient === 'd-skip-1' && s.msg.alert !== undefined)!;
+    const acceptPayload = alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-skip-1', kind: 'action', actionPayload: acceptPayload, timestamp: h.getNow() });
+    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
+
+    // Requester marks "Not donated".
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_skip:${req.id}:${donor1.id}`, timestamp: h.getNow() });
+    expect(h.storage.alerts.findByRequestAndDonor(req.id, donor1.id)?.state).toBe('DECLINED');
+    expect(h.storage.requests.findById(req.id)?.status).toBe('OPEN');
+    expect(h.storage.donors.findById(donor1.id)?.status).toBe('available');
+  });
+
+  it('donate_confirm rejects forged/non-accepted alerts and is idempotent', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-cf-1', '+919000000401', 'O-', 13.083, 80.271);
+    await h.registerDonor('TELEGRAM', 'd-cf-bystander', '+919000000402', 'B-', 13.083, 80.271);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:O_NEG', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:urgent', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 6 CF', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    const donor1 = h.storage.donors.findByPlatformAccount('TELEGRAM', 'd-cf-1')!;
+    const bystander = h.storage.donors.findByPlatformAccount('TELEGRAM', 'd-cf-bystander')!;
+
+    // Forged confirm for bystander (no alert) -> rejected.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_confirm:${req.id}:${bystander.id}`, timestamp: h.getNow() });
+    expect(h.storage.donors.findById(bystander.id)?.status).toBe('available');
+
+    // Confirm for donor1 BEFORE accepting (alert is still SENT) -> rejected.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_confirm:${req.id}:${donor1.id}`, timestamp: h.getNow() });
+    expect(h.storage.donors.findById(donor1.id)?.status).toBe('available');
+
+    // Donor1 accepts -> first confirm succeeds, second confirm is idempotent.
+    const alert1 = h.sent.find((s) => s.recipient === 'd-cf-1' && s.msg.alert !== undefined)!;
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-cf-1', kind: 'action', actionPayload: alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_confirm:${req.id}:${donor1.id}`, timestamp: h.getNow() });
+    const firstEndDate = h.storage.donors.findById(donor1.id)?.cooldownEndDate?.getTime();
+    expect(firstEndDate).toBeDefined();
+
+    h.advanceDays(5);
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: `donate_confirm:${req.id}:${donor1.id}`, timestamp: h.getNow() });
+    expect(h.storage.donors.findById(donor1.id)?.cooldownEndDate?.getTime()).toBe(firstEndDate);
+    expect(h.sent.filter((s) => s.recipient === 'coord-1').at(-1)?.msg.body.toLowerCase()).toContain('already been confirmed');
+  });
+
+  it('rejects wildcard delete:* payloads and notifies active requester on /delete', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-del-1', '+919000000501', 'A-', 13.083, 80.271);
+    h.sent.length = 0;
+
+    // Wildcard delete:other without session must NOT delete donor.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'action', actionPayload: 'delete:other', timestamp: h.getNow() });
+    expect(h.storage.donors.listAll()).toHaveLength(1);
+
+    // Donor accepts active request, then deletes profile via proper /delete flow.
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:A_NEG', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:critical', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 7 Del', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const req = h.storage.requests.listAll()[0]!;
+    const alert1 = h.sent.find((s) => s.recipient === 'd-del-1' && s.msg.alert !== undefined)!;
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'action', actionPayload: alert1.msg.actions!.find((a) => a.kind === 'accept')!.payload, timestamp: h.getNow() });
+    expect(h.storage.requests.findById(req.id)?.status).toBe('FULFILLED');
+
+    h.sent.length = 0;
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'text', text: '/delete', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-del-1', kind: 'action', actionPayload: 'delete:confirm', timestamp: h.getNow() });
+
+    expect(h.storage.donors.listAll()).toHaveLength(0);
+    expect(h.storage.requests.findById(req.id)?.status).toBe('OPEN');
+    expect(h.sent.some((s) => s.recipient === 'coord-1' && s.msg.title === 'Accepted donor withdrew')).toBe(true);
+  });
+
+  it('deduplicates repeated report: actions from the same donor on the same request', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.registerDonor('TELEGRAM', 'd-rep-1', '+919000000601', 'B-', 13.083, 80.271);
+    h.sent.length = 0;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:B_NEG', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:routine', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 8 Rep', timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    const alert1 = h.sent.find((s) => s.recipient === 'd-rep-1' && s.msg.alert !== undefined)!;
+    const reportPayload = alert1.msg.actions!.find((a) => a.kind === 'report')!.payload;
+
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-rep-1', kind: 'action', actionPayload: reportPayload, timestamp: h.getNow() });
+    await h.orchestrator.handle({ platform: 'TELEGRAM', senderId: 'd-rep-1', kind: 'action', actionPayload: reportPayload, timestamp: h.getNow() });
+
+    expect(h.storage.reports.listAll()).toHaveLength(1);
+    expect(h.sent.filter((s) => s.recipient === 'd-rep-1').at(-1)?.msg.body.toLowerCase()).toContain('already reported');
+  });
+
+  it('rejects sensitive commands and actions in group chats', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    await h.orchestrator.handle({
+      platform: 'TELEGRAM',
+      senderId: 'user-grp',
+      kind: 'text',
+      text: '/start',
+      chatType: 'group',
+      timestamp: h.getNow(),
+    });
+    expect(h.sent.at(-1)?.msg.body.toLowerCase()).toContain('private dms');
+
+    await h.orchestrator.handle({
+      platform: 'TELEGRAM',
+      senderId: 'user-grp',
+      kind: 'action',
+      actionPayload: 'profile:update',
+      chatType: 'supergroup',
+      timestamp: h.getNow(),
+    });
+    expect(h.sent.at(-1)?.msg.body.toLowerCase()).toContain('private dms');
+  });
 });

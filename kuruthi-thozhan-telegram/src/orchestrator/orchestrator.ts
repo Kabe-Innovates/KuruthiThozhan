@@ -30,6 +30,7 @@ import type {
 } from '../domain/entities.js';
 import { match, rankByTier, type MatchCandidate } from '../domain/matching.js';
 import type { Platform, RequestStatus } from '../domain/types.js';
+import { distanceKm } from '../domain/vicinity.js';
 import {
   buildAlert,
   evaluateDispatchExpansion,
@@ -59,7 +60,11 @@ import {
   updateProfile,
 } from '../services/profile.js';
 import { evaluateSuspension, recordLegitimacyReport } from '../services/rateLimit.js';
-import { createBloodRequest } from '../services/request.js';
+import {
+  MAX_PENDING_PER_REQUESTER,
+  canRequesterSubmit,
+  createBloodRequest,
+} from '../services/request.js';
 import {
   evaluateEscalation,
   onAccept,
@@ -79,6 +84,10 @@ import {
 } from './requestFlow.js';
 
 export const SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const MAX_SESSIONS = 5000;
+const SENSITIVE_PURGE_AGE_MS = 24 * 60 * 60 * 1000;
+const CHAPTER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const COMMAND_RE = /^\/([a-z]+)(?:@\w+)?(?:\s|$)/i;
 
 type ActiveSession =
   | {
@@ -141,8 +150,56 @@ const ACTIVE_REQUEST_STATUSES: readonly RequestStatus[] = [
   'PARTIALLY_FULFILLED',
 ];
 
+const TERMINAL_REQUEST_STATUSES: readonly RequestStatus[] = [
+  'FULFILLED',
+  'CLOSED',
+  'EXPIRED',
+  'REJECTED',
+];
+
 function sessionKey(platform: Platform, senderId: PlatformId): string {
   return `${platform}:${senderId}`;
+}
+
+/** Strict non-negative integer parsing (rejects decimals/trailing junk). */
+function parseStrictInt(raw: string | undefined): number {
+  if (raw === undefined) return NaN;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return NaN;
+  return Number(trimmed);
+}
+
+/** Strict YYYY-MM-DD UTC date parsing that rejects JS rollover (e.g. 2026-02-31). */
+function parseStrictIsoDate(raw: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
+  if (m === null) return new Date(NaN);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return new Date(NaN);
+  }
+  return date;
+}
+
+function isValidLatLng(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+function googleMapsUrl(lat: number, lng: number): string {
+  return `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(6)},${lng.toFixed(6)}`;
 }
 
 /** Format a phone number with leading `+` so Telegram auto-links it for 1-tap dialing. */
@@ -150,10 +207,28 @@ function formatDialablePhone(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   const digits = trimmed.replace(/\D/g, '');
-  if (digits.length < 7) return undefined;
+  if (digits.length < 7 || digits.length > 15) return undefined;
   if (trimmed.startsWith('+')) return `+${digits}`;
   if (digits.length === 10) return `+91${digits}`;
   return `+${digits}`;
+}
+
+/** Recompute request status from alerts for active/fulfilled requests. */
+function recomputeReopenStatus(
+  current: RequestStatus,
+  acceptedCount: number,
+  unitsNeeded: number,
+): RequestStatus {
+  if (
+    current !== 'OPEN' &&
+    current !== 'PARTIALLY_FULFILLED' &&
+    current !== 'FULFILLED'
+  ) {
+    return current;
+  }
+  if (acceptedCount >= unitsNeeded) return 'FULFILLED';
+  if (acceptedCount > 0) return 'PARTIALLY_FULFILLED';
+  return 'OPEN';
 }
 
 export class ConversationOrchestrator {
@@ -170,6 +245,7 @@ export class ConversationOrchestrator {
   private readonly requestFlowService: RequestFlowService;
   private readonly sessions = new Map<string, ActiveSession>();
   private readonly escalationSent = new Map<RequestId, Set<EscalationLevel>>();
+  private readonly confirmedDonations = new Set<string>();
 
   constructor(deps: OrchestratorDeps) {
     this.storage = deps.storage;
@@ -240,6 +316,17 @@ export class ConversationOrchestrator {
     return coord !== undefined && coord.active;
   }
 
+  private setSession(key: string, session: ActiveSession): void {
+    if (!this.sessions.has(key) && this.sessions.size >= MAX_SESSIONS) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessions.delete(oldestKey);
+      }
+    }
+    this.sessions.delete(key);
+    this.sessions.set(key, session);
+  }
+
   private expireIdleSession(
     key: string,
     nowMs: number,
@@ -262,6 +349,8 @@ export class ConversationOrchestrator {
 
     const now = this.nowFn();
     const key = sessionKey(platform, senderId);
+    const isNonPrivate =
+      inbound.chatType !== undefined && inbound.chatType !== 'private';
 
     // Update last-interacted platform for existing donors (Req 7.5).
     const existingDonor = this.storage.donors.findByPlatformAccount(
@@ -280,6 +369,12 @@ export class ConversationOrchestrator {
     // 1. Always handle alert & coordinator inline actions first (even mid-session).
     if (inbound.kind === 'action' && inbound.actionPayload !== undefined) {
       const payload = inbound.actionPayload;
+      if (isNonPrivate) {
+        await this.sendTo(platform, senderId, {
+          body: 'For your privacy and security, KuruthiThozhan only works in private DMs. Please message the bot directly.',
+        });
+        return;
+      }
       if (
         payload.startsWith('accept:') ||
         payload.startsWith('decline:') ||
@@ -319,30 +414,63 @@ export class ConversationOrchestrator {
     }
 
     const text = inbound.kind === 'text' ? (inbound.text?.trim() ?? '') : '';
+    const cmdMatch = COMMAND_RE.exec(text);
+    const cmd = cmdMatch?.[1]?.toLowerCase();
 
     // 2. Top-level commands always start cleanly (clearing any stale session).
-    if (text.startsWith('/help')) {
+    if (cmd === 'help') {
       this.sessions.delete(key);
       await this.sendHelp(platform, senderId);
       return;
     }
-    if (text.startsWith('/myid')) {
+    if (cmd === 'myid') {
       await this.sendTo(platform, senderId, {
         title: 'Your Chat ID',
-        body: `Your ${platform} chat ID is: ${senderId}\n\nUse this numeric ID in ADMIN_TELEGRAM_IDS or COORDINATOR_TELEGRAM_IDS.`,
+        body: `Your ${platform} chat ID is: ${senderId}\n\nShare this ID with your chapter admin if you need coordinator access.`,
       });
       return;
     }
-    if (text.startsWith('/start')) {
+
+    if (
+      isNonPrivate &&
+      (cmd === 'start' ||
+        cmd === 'request' ||
+        cmd === 'emergency' ||
+        cmd === 'status' ||
+        cmd === 'profile' ||
+        cmd === 'close' ||
+        cmd === 'stats' ||
+        cmd === 'delete')
+    ) {
+      await this.sendTo(platform, senderId, {
+        body: 'For your privacy and security, KuruthiThozhan only works in private DMs. Please message the bot directly.',
+      });
+      return;
+    }
+
+    if (cmd === 'start') {
       this.sessions.delete(key);
-      const chapterParam = text.split(/\s+/)[1];
+      const rawChapter = text.split(/\s+/)[1];
+      let chapterParam: string | undefined;
+      if (rawChapter !== undefined) {
+        if (
+          CHAPTER_ID_RE.test(rawChapter) &&
+          this.storage.chapters.findById(rawChapter) !== undefined
+        ) {
+          chapterParam = rawChapter;
+        } else {
+          await this.sendTo(platform, senderId, {
+            body: 'Note: the chapter code in your invite link was not recognized and has been ignored.',
+          });
+        }
+      }
       const transition = this.registrationService.start(
         platform,
         senderId,
         chapterParam,
       );
       if (transition.session.step !== 'existing_account') {
-        this.sessions.set(key, {
+        this.setSession(key, {
           kind: 'registration',
           state: transition.session,
           lastActivityMs: now.getTime(),
@@ -353,8 +481,22 @@ export class ConversationOrchestrator {
       }
       return;
     }
-    if (text.startsWith('/request') || text.startsWith('/emergency')) {
+    if (cmd === 'request' || cmd === 'emergency') {
       this.sessions.delete(key);
+      if (
+        !canRequesterSubmit(
+          platform,
+          senderId,
+          this.storage.requests.listAll(),
+          now,
+        )
+      ) {
+        await this.sendTo(platform, senderId, {
+          title: 'Request limit reached',
+          body: `You already have ${MAX_PENDING_PER_REQUESTER} active or pending blood requests. Please close an existing request with /close before submitting a new one.`,
+        });
+        return;
+      }
       const trusted = this.isTrustedRequester(platform, senderId);
       const transition = this.requestFlowService.start(
         platform,
@@ -362,7 +504,7 @@ export class ConversationOrchestrator {
         trusted,
       );
       if (transition.session.step !== 'aborted') {
-        this.sessions.set(key, {
+        this.setSession(key, {
           kind: 'request',
           state: transition.session,
           lastActivityMs: now.getTime(),
@@ -373,37 +515,38 @@ export class ConversationOrchestrator {
       }
       return;
     }
-    if (text.startsWith('/status')) {
+    if (cmd === 'status') {
       this.sessions.delete(key);
       await this.sendStatusMenu(platform, senderId);
       return;
     }
-    if (text.startsWith('/profile')) {
+    if (cmd === 'profile') {
       this.sessions.delete(key);
       await this.sendProfileView(platform, senderId);
       return;
     }
-    if (text.startsWith('/close')) {
+    if (cmd === 'close') {
       this.sessions.delete(key);
       await this.sendCloseMenu(platform, senderId);
       return;
     }
-    if (text.startsWith('/stats')) {
+    if (cmd === 'stats') {
       this.sessions.delete(key);
       await this.sendStats(platform, senderId);
       return;
     }
-    if (text.startsWith('/delete')) {
+    if (cmd === 'delete') {
       this.sessions.delete(key);
       await this.sendDeleteConfirm(platform, senderId, now);
       return;
     }
-    if (text === '/cancel') {
+    if (cmd === 'cancel') {
       const had = this.sessions.delete(key);
       await this.sendTo(platform, senderId, {
         body: had
           ? 'Current action cancelled.'
           : 'No active action to cancel. Send /help to see commands.',
+        clearKeyboard: had,
       });
       return;
     }
@@ -411,8 +554,16 @@ export class ConversationOrchestrator {
     // 3. Check active session (enforce 15-min idle timeout, discarding partial data).
     const active = this.expireIdleSession(key, now.getTime());
     if (active === undefined) {
-      if (this.sessions.has(key)) {
-        // Already deleted inside expireIdleSession
+      if (
+        inbound.kind === 'action' &&
+        inbound.actionPayload !== undefined &&
+        (inbound.actionPayload.startsWith('consent:') ||
+          inbound.actionPayload.startsWith('req_'))
+      ) {
+        await this.sendTo(platform, senderId, {
+          body: 'This prompt expired — send /start or /request.',
+        });
+        return;
       }
       await this.sendTo(platform, senderId, {
         body: 'Send /start to register, /request to raise a blood request, or /help for all commands.',
@@ -457,9 +608,18 @@ export class ConversationOrchestrator {
       case 'profile_update_location':
         await this.handleProfileLocationReply(key, inbound);
         break;
-      case 'awaiting_delete_confirm':
-        await this.sendDeleteConfirm(platform, senderId, now);
+      case 'awaiting_delete_confirm': {
+        const lower = text.toLowerCase();
+        if (lower === 'no' || lower === 'n' || lower === 'cancel') {
+          this.sessions.delete(key);
+          await this.sendTo(platform, senderId, {
+            body: 'Profile deletion cancelled.',
+          });
+        } else {
+          await this.sendDeleteConfirm(platform, senderId, now);
+        }
         break;
+      }
     }
   }
 
@@ -482,7 +642,7 @@ export class ConversationOrchestrator {
     ) {
       this.sessions.delete(key);
     } else {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'registration',
         state: transition.session,
         lastActivityMs: now.getTime(),
@@ -491,31 +651,73 @@ export class ConversationOrchestrator {
 
     const collected = this.registrationService.collected(transition.session);
     if (collected !== null) {
-      // Hash phone immediately — never persist plaintext phone number.
-      const phoneInput = collected.contactPhone ?? `${platform}:${senderId}`;
-      const phoneHash = hashPhone(phoneInput, this.phoneHashSalt);
-      const existingByPhone = this.storage.donors.findByPhoneHash(phoneHash);
-
-      if (existingByPhone !== undefined) {
-        this.storage.donors.linkPlatformAccount({
-          platform,
-          platformId: senderId,
-          donorId: existingByPhone.id,
+      const contactPhone = collected.contactPhone?.trim();
+      if (contactPhone === undefined || contactPhone.length === 0) {
+        await this.sendTo(platform, senderId, {
+          title: 'Registration incomplete',
+          body: 'A verified phone number is required to complete registration. Please send /start and tap "Share phone number".',
+          clearKeyboard: true,
         });
-        this.storage.donors.save({
-          ...existingByPhone,
+        return;
+      }
+
+      // Hash phone immediately — never persist plaintext phone number.
+      const phoneHash = hashPhone(contactPhone, this.phoneHashSalt);
+      const linkedExisting = this.storage.runInTransaction(() => {
+        const existingByPhone = this.storage.donors.findByPhoneHash(phoneHash);
+
+        if (existingByPhone !== undefined) {
+          this.storage.donors.linkPlatformAccount({
+            platform,
+            platformId: senderId,
+            donorId: existingByPhone.id,
+          });
+          this.storage.donors.save({
+            ...existingByPhone,
+            bloodType: collected.bloodType,
+            location: encryptLocation(
+              collected.location,
+              this.keyRef,
+              this.keyProvider,
+            ),
+            lastInteractedPlatform: platform,
+            consent: true,
+            ...(collected.chapterId !== undefined
+              ? { chapterId: collected.chapterId }
+              : {}),
+          });
+          return true;
+        }
+
+        const donorId = `donor-${randomUUID().slice(0, 8)}` as DonorId;
+        const encryptedLocation = encryptLocation(
+          collected.location,
+          this.keyRef,
+          this.keyProvider,
+        );
+        const donor: DonorProfile = {
+          id: donorId,
+          phoneHash,
           bloodType: collected.bloodType,
-          location: encryptLocation(
-            collected.location,
-            this.keyRef,
-            this.keyProvider,
-          ),
+          location: encryptedLocation,
+          status: 'available',
+          preferredPlatform: platform,
           lastInteractedPlatform: platform,
           consent: true,
           ...(collected.chapterId !== undefined
             ? { chapterId: collected.chapterId }
             : {}),
+        };
+        this.storage.donors.save(donor);
+        this.storage.donors.linkPlatformAccount({
+          platform,
+          platformId: senderId,
+          donorId,
         });
+        return false;
+      });
+
+      if (linkedExisting) {
         await this.sendTo(platform, senderId, {
           title: 'Account linked',
           body:
@@ -524,32 +726,6 @@ export class ConversationOrchestrator {
         });
         return;
       }
-
-      const donorId = `donor-${randomUUID().slice(0, 8)}` as DonorId;
-      const encryptedLocation = encryptLocation(
-        collected.location,
-        this.keyRef,
-        this.keyProvider,
-      );
-      const donor: DonorProfile = {
-        id: donorId,
-        phoneHash,
-        bloodType: collected.bloodType,
-        location: encryptedLocation,
-        status: 'available',
-        preferredPlatform: platform,
-        lastInteractedPlatform: platform,
-        consent: true,
-        ...(collected.chapterId !== undefined
-          ? { chapterId: collected.chapterId }
-          : {}),
-      };
-      this.storage.donors.save(donor);
-      this.storage.donors.linkPlatformAccount({
-        platform,
-        platformId: senderId,
-        donorId,
-      });
     }
 
     for (const msg of transition.messages) {
@@ -576,7 +752,7 @@ export class ConversationOrchestrator {
     ) {
       this.sessions.delete(key);
     } else {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'request',
         state: transition.session,
         lastActivityMs: now.getTime(),
@@ -590,10 +766,21 @@ export class ConversationOrchestrator {
     const draft = this.requestFlowService.collected(transition.session);
     if (draft === null) return;
 
+    const existingRequests = this.storage.requests.listAll();
+    if (!canRequesterSubmit(platform, senderId, existingRequests, now)) {
+      await this.sendTo(platform, senderId, {
+        title: 'Request limit reached',
+        body: `You already have ${MAX_PENDING_PER_REQUESTER} active or pending blood requests. Please close an existing request with /close before submitting a new one.`,
+        clearKeyboard: true,
+      });
+      return;
+    }
+
     const hospital = this.storage.hospitals.findById(draft.hospitalId);
     if (hospital === undefined) {
       await this.sendTo(platform, senderId, {
         body: 'Selected hospital could not be found. Please start again with /request.',
+        clearKeyboard: true,
       });
       return;
     }
@@ -618,7 +805,7 @@ export class ConversationOrchestrator {
       },
       {
         hospitals: this.storage.hospitals.listAll(),
-        existingRequests: this.storage.requests.listAll(),
+        existingRequests,
         now,
       },
     );
@@ -628,6 +815,7 @@ export class ConversationOrchestrator {
       await this.sendTo(platform, senderId, {
         title: 'Request validation failed',
         body: reasons,
+        clearKeyboard: true,
       });
       return;
     }
@@ -644,6 +832,7 @@ export class ConversationOrchestrator {
         body:
           `Request ${request.id} (${renderBloodType(request.bloodType)}, ${request.unitsNeeded} unit(s) at ${hospital.name}) ` +
           `has been sent to verified coordinators for quick review.${result.flagged ? '\nNote: flagged for duplicate/location check.' : ''}`,
+        clearKeyboard: true,
       });
 
       const dialablePhone = formatDialablePhone(request.requesterContact);
@@ -665,11 +854,20 @@ export class ConversationOrchestrator {
           approvalActions.unshift({
             kind: 'generic',
             label: `📞 Call / WhatsApp ${dialablePhone}`,
-            payload: `call:${request.id}`,
+            payload: '',
             url: `https://wa.me/${waDigits}`,
           });
         }
       }
+
+      const pinLine =
+        request.requesterLocation !== undefined
+          ? `\nRequester pin: ${request.requesterLocation.lat.toFixed(4)}, ${request.requesterLocation.lng.toFixed(4)}` +
+            (hospital.location !== undefined
+              ? ` (${distanceKm(hospital.location, request.requesterLocation).toFixed(1)} km from hospital)`
+              : '') +
+            `\nMap: ${googleMapsUrl(request.requesterLocation.lat, request.requesterLocation.lng)}`
+          : '';
 
       const approvalMsg: OutboundMessage = {
         title: result.flagged
@@ -682,8 +880,8 @@ export class ConversationOrchestrator {
           `Units: ${request.unitsNeeded}\n` +
           `Urgency: ${request.urgency.toUpperCase()}\n` +
           `Requester contact: ${dialablePhone ?? 'Not provided'}\n` +
-          `Patient/Ward (internal only): ${request.patientRef ?? 'N/A'}\n` +
-          `Requester pin: ${request.requesterLocation?.lat.toFixed(4)}, ${request.requesterLocation?.lng.toFixed(4)}` +
+          `Patient/Ward (internal only): ${request.patientRef ?? 'N/A'}` +
+          pinLine +
           flagLine,
         ...(request.slipPhotoFileId !== undefined
           ? { photoFileId: request.slipPhotoFileId }
@@ -708,6 +906,7 @@ export class ConversationOrchestrator {
         `Requirement: ${renderBloodType(request.bloodType)} (${request.unitsNeeded} unit(s), ${request.urgency})\n` +
         `Matched donors alerted: ${dispatch.sentCount} (anonymized)${capNote}\n` +
         `Search radius: ${request.currentRadiusKm} km (EXACT match first; compatible tier opens after 15 min if unfilled).`,
+      clearKeyboard: true,
     });
   }
 
@@ -763,6 +962,17 @@ export class ConversationOrchestrator {
     }
 
     if (verb === 'approve') {
+      if (
+        req.requesterPlatform === platform &&
+        req.requesterPlatformId === senderId &&
+        req.flaggedReason !== undefined
+      ) {
+        await this.sendTo(platform, senderId, {
+          body: 'You cannot self-approve a flagged duplicate request. Another coordinator must review and approve it.',
+        });
+        return;
+      }
+
       const opened: BloodRequest = {
         ...req,
         status: 'OPEN',
@@ -902,10 +1112,7 @@ export class ConversationOrchestrator {
       }
     }
 
-    this.storage.requests.save({
-      ...request,
-      lastDispatchedAt: now,
-    });
+    this.storage.requests.updateLastDispatchedAt(request.id, now);
 
     // Privacy check: callers only ever receive anonymized counts.
     return {
@@ -927,13 +1134,25 @@ export class ConversationOrchestrator {
     const parts = payload.split(':');
     const verb = parts[0];
     const requestId = parts[1] as RequestId | undefined;
-    const donorId = parts[2] as DonorId | undefined;
-    if (requestId === undefined || donorId === undefined) return;
+    const payloadDonorId = parts[2] as DonorId | undefined;
+    if (requestId === undefined) return;
+
+    // Security (IDOR fix): always derive donor identity from authenticated senderId.
+    const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
+    if (
+      donor === undefined ||
+      (payloadDonorId !== undefined && payloadDonorId !== donor.id)
+    ) {
+      await this.sendTo(platform, senderId, {
+        body: 'This alert does not belong to your account.',
+      });
+      return;
+    }
+    const donorId = donor.id;
 
     const request = this.storage.requests.findById(requestId);
     const alert = this.storage.alerts.findByRequestAndDonor(requestId, donorId);
-    const donor = this.storage.donors.findById(donorId);
-    if (request === undefined || alert === undefined || donor === undefined) {
+    if (request === undefined || alert === undefined) {
       await this.sendTo(platform, senderId, {
         body: 'This alert is no longer available.',
       });
@@ -941,6 +1160,15 @@ export class ConversationOrchestrator {
     }
 
     if (verb === 'report') {
+      if (
+        this.storage.reports.hasReport(request.hospitalId, donorId, request.id)
+      ) {
+        await this.sendTo(platform, senderId, {
+          body: 'You have already reported this request. Coordinators have been notified.',
+        });
+        return;
+      }
+
       const newReport = {
         id: `rep-${randomUUID().slice(0, 8)}` as LegitimacyReportId,
         hospitalId: request.hospitalId,
@@ -963,11 +1191,44 @@ export class ConversationOrchestrator {
           outcome.decision === 'suspended' &&
           outcome.suspendedHospital !== undefined
         ) {
-          this.storage.hospitals.save(outcome.suspendedHospital);
-          for (const reqId of outcome.cancelledRequestIds ?? []) {
-            const targetReq = this.storage.requests.findById(reqId);
-            if (targetReq !== undefined) {
-              this.storage.requests.save({ ...targetReq, status: 'CLOSED' });
+          const donorNotifs: Array<{
+            donorId: DonorId;
+            message: OutboundMessage;
+          }> = [];
+          const suspendedIdSet = new Set<RequestId>(
+            outcome.cancelledRequestIds ?? [],
+          );
+          for (const r of this.storage.requests.listByStatuses([
+            'PENDING_APPROVAL',
+          ])) {
+            if (r.hospitalId === hospital.id) {
+              suspendedIdSet.add(r.id);
+            }
+          }
+
+          this.storage.runInTransaction(() => {
+            this.storage.hospitals.save(outcome.suspendedHospital!);
+            for (const reqId of suspendedIdSet) {
+              const targetReq = this.storage.requests.findById(reqId);
+              if (targetReq === undefined || targetReq.status === 'CLOSED') {
+                continue;
+              }
+              const targetAlerts = this.storage.alerts.listByRequest(reqId);
+              const closeOutcome = manualClose(targetReq, targetAlerts);
+              this.storage.requests.save(closeOutcome.request);
+              for (const a of closeOutcome.alerts) {
+                this.storage.alerts.save(a);
+              }
+              for (const n of closeOutcome.notifications) {
+                donorNotifs.push({ donorId: n.donorId, message: n.message });
+              }
+            }
+          });
+
+          for (const n of donorNotifs) {
+            const targetDonor = this.storage.donors.findById(n.donorId);
+            if (targetDonor !== undefined) {
+              await this.deliverToDonor(targetDonor, n.message);
             }
           }
           if (outcome.adminNotification !== undefined) {
@@ -987,10 +1248,12 @@ export class ConversationOrchestrator {
     }
 
     if (verb === 'cooldown') {
-      // Decline the alert cleanly if it is still awaiting a response.
+      let headerText =
+        'Pick a cooldown duration — you return to available automatically (no reason needed):';
       if (alert.state === 'SENT') {
-        const outcome = recordResponse(alert, { kind: 'decline' });
-        if (outcome.kind === 'declined') {
+        const transitioned = this.storage.runInTransaction(() => {
+          const outcome = recordResponse(alert, { kind: 'decline' });
+          if (outcome.kind !== 'declined') return false;
           this.storage.alerts.save(outcome.alert);
           this.storage.interactions.save({
             id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
@@ -1004,12 +1267,20 @@ export class ConversationOrchestrator {
           if (track.statusChanged) {
             this.storage.requests.save(track.request);
           }
+          return true;
+        });
+        if (transitioned) {
+          headerText =
+            'Alert declined. Pick a cooldown duration — you return to available automatically (no reason needed):';
         }
+      } else if (alert.state === 'ACCEPTED') {
+        headerText =
+          'Note: you have already accepted this request — please contact the requester or coordinator if you can no longer donate.\n\nPick a cooldown duration for future requests (no reason needed):';
       }
 
       await this.sendTo(platform, senderId, {
         title: 'Set Cooldown (max 3 months)',
-        body: 'Alert declined. Pick a cooldown duration — you return to available automatically (no reason needed):',
+        body: headerText,
         actions: [
           { kind: 'generic', label: '7 days', payload: 'status:days:7' },
           { kind: 'generic', label: '30 days', payload: 'status:days:30' },
@@ -1037,7 +1308,8 @@ export class ConversationOrchestrator {
     if (
       request.status === 'FULFILLED' ||
       request.status === 'CLOSED' ||
-      request.status === 'EXPIRED'
+      request.status === 'EXPIRED' ||
+      request.status === 'REJECTED'
     ) {
       await this.sendTo(platform, senderId, {
         body: `Thank you for responding! Request ${request.id} is already ${request.status.toLowerCase()}. You remain available for future emergencies.`,
@@ -1045,29 +1317,44 @@ export class ConversationOrchestrator {
       return;
     }
 
-    if (alert.state === 'EXPIRED') {
+    // Guard double-taps & stale states before calling recordResponse (which throws on non-SENT).
+    if (alert.state !== 'SENT') {
+      const stateMessages: Record<Exclude<Alert['state'], 'SENT'>, string> = {
+        ACCEPTED:
+          'You have already accepted this alert. Thank you for stepping up!',
+        DECLINED:
+          'You have already declined this alert. You remain available for future emergencies.',
+        SUPERSEDED:
+          'This alert has been superseded (the request was updated or filled). Thank you for responding!',
+        EXPIRED:
+          'This alert has expired. Thank you for responding — you remain available for future emergencies.',
+      };
       await this.sendTo(platform, senderId, {
-        body: 'This alert has expired. Thank you for responding — you remain available for future emergencies.',
+        body: stateMessages[alert.state],
       });
       return;
     }
 
     if (verb === 'decline') {
-      const outcome = recordResponse(alert, { kind: 'decline' });
-      if (outcome.kind !== 'declined') return;
-      this.storage.alerts.save(outcome.alert);
-      this.storage.interactions.save({
-        id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
-        donorId,
-        requestId,
-        type: 'DECLINED',
-        createdAt: now,
+      const declined = this.storage.runInTransaction(() => {
+        const outcome = recordResponse(alert, { kind: 'decline' });
+        if (outcome.kind !== 'declined') return false;
+        this.storage.alerts.save(outcome.alert);
+        this.storage.interactions.save({
+          id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
+          donorId,
+          requestId,
+          type: 'DECLINED',
+          createdAt: now,
+        });
+        const updatedAlerts = this.storage.alerts.listByRequest(requestId);
+        const track = onDecline(request, updatedAlerts);
+        if (track.statusChanged) {
+          this.storage.requests.save(track.request);
+        }
+        return true;
       });
-      const updatedAlerts = this.storage.alerts.listByRequest(requestId);
-      const track = onDecline(request, updatedAlerts);
-      if (track.statusChanged) {
-        this.storage.requests.save(track.request);
-      }
+      if (!declined) return;
       await this.sendTo(platform, senderId, {
         body: 'Alert declined. Thank you for responding — you remain available for future emergencies.',
       });
@@ -1077,34 +1364,56 @@ export class ConversationOrchestrator {
     if (verb === 'accept') {
       const hospital = this.storage.hospitals.findById(request.hospitalId);
       const hospitalName = hospital?.name ?? 'the hospital';
-      const outcome = recordResponse(
-        alert,
-        { kind: 'accept', etaMinutes: 1 },
-        {
-          name: hospitalName,
-          address: hospital?.address ?? hospitalName,
-          ...(hospital?.location !== undefined
-            ? { location: hospital.location }
-            : {}),
-        },
-      );
-      if (outcome.kind !== 'accepted') return;
+      const acceptResult = this.storage.runInTransaction(() => {
+        const outcome = recordResponse(
+          alert,
+          { kind: 'accept', etaMinutes: 1 },
+          {
+            name: hospitalName,
+            address: hospital?.address ?? hospitalName,
+            ...(hospital?.location !== undefined
+              ? { location: hospital.location }
+              : {}),
+          },
+        );
+        if (outcome.kind !== 'accepted') return null;
 
-      this.storage.alerts.save(outcome.alert);
-      this.storage.interactions.save({
-        id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
-        donorId,
-        requestId,
-        type: 'ACCEPTED',
-        createdAt: now,
+        this.storage.alerts.save(outcome.alert);
+        this.storage.interactions.save({
+          id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
+          donorId,
+          requestId,
+          type: 'ACCEPTED',
+          createdAt: now,
+        });
+
+        const updatedAlerts = this.storage.alerts.listByRequest(requestId);
+        const track = onAccept(request, updatedAlerts);
+        this.storage.requests.save(track.request);
+
+        let fulfilledNotifs: Array<{
+          donorId: DonorId;
+          message: OutboundMessage;
+        }> = [];
+        if (track.fulfilled && track.statusChanged) {
+          const fulfilledOutcome = onFulfilled(track.request, updatedAlerts);
+          for (const a of fulfilledOutcome.alerts) {
+            this.storage.alerts.save(a);
+          }
+          fulfilledNotifs = fulfilledOutcome.notifications.map((n) => ({
+            donorId: n.donorId,
+            message: n.message,
+          }));
+        }
+
+        return { outcome, track, fulfilledNotifs };
       });
+      if (acceptResult === null) return;
 
-      const updatedAlerts = this.storage.alerts.listByRequest(requestId);
-      const track = onAccept(request, updatedAlerts);
-      this.storage.requests.save(track.request);
+      const { outcome, track, fulfilledNotifs } = acceptResult;
 
       // Prompt donor for ETA.
-      this.sessions.set(sessionKey(platform, senderId), {
+      this.setSession(sessionKey(platform, senderId), {
         kind: 'awaiting_eta',
         alertId: alert.id,
         requestId,
@@ -1115,22 +1424,30 @@ export class ConversationOrchestrator {
         dialableReqContact !== undefined
           ? `\nRequester contact: ${dialableReqContact}`
           : '';
+      const acceptActions: OutboundAction[] = [];
+      if (dialableReqContact !== undefined) {
+        const waDigits = dialableReqContact.replace(/\D/g, '');
+        if (waDigits.length >= 10) {
+          acceptActions.push({
+            kind: 'generic',
+            label: `📞 Call / WhatsApp ${dialableReqContact}`,
+            payload: '',
+            url: `https://wa.me/${waDigits}`,
+          });
+        }
+      }
       await this.sendTo(platform, senderId, {
         title: 'Thank you for accepting!',
         body:
-          `Hospital: ${hospitalName}\n` +
-          `Address: ${hospital?.address ?? 'Check with coordinator'}` +
+          `${outcome.donorMessage.body}` +
           contactLine +
           '\n\nWhat is your estimated arrival time in minutes? (e.g., 30)',
+        ...(acceptActions.length > 0 ? { actions: acceptActions } : {}),
       });
 
-      // Auto-lock & notify unresponded donors once accepted === unitsNeeded.
+      // Notify unresponded donors & requester once accepted === unitsNeeded.
       if (track.fulfilled && track.statusChanged) {
-        const fulfilledOutcome = onFulfilled(track.request, updatedAlerts);
-        for (const a of fulfilledOutcome.alerts) {
-          this.storage.alerts.save(a);
-        }
-        for (const n of fulfilledOutcome.notifications) {
+        for (const n of fulfilledNotifs) {
           const target = this.storage.donors.findById(n.donorId);
           if (target !== undefined) {
             await this.deliverToDonor(target, n.message);
@@ -1159,11 +1476,10 @@ export class ConversationOrchestrator {
     _now: Date,
   ): Promise<void> {
     const { platform, senderId } = inbound;
-    const raw = inbound.text?.trim() ?? '';
-    const eta = Number.parseInt(raw, 10);
-    if (!Number.isFinite(eta) || eta < 1 || eta > 240) {
+    const eta = parseStrictInt(inbound.text);
+    if (!Number.isInteger(eta) || eta < 1 || eta > 240) {
       await this.sendTo(platform, senderId, {
-        body: 'Please reply with your ETA in minutes (a number between 1 and 240).',
+        body: 'Please reply with your ETA in minutes (a whole number between 1 and 240).',
       });
       return;
     }
@@ -1176,7 +1492,7 @@ export class ConversationOrchestrator {
     this.storage.alerts.save({ ...alert, etaMinutes: eta });
 
     // Ask donor consent before sharing their phone contact with the requester.
-    this.sessions.set(key, {
+    this.setSession(key, {
       kind: 'awaiting_share_contact',
       alertId,
       requestId,
@@ -1200,6 +1516,13 @@ export class ConversationOrchestrator {
     inbound: InboundMessage,
   ): Promise<void> {
     const { platform, senderId } = inbound;
+    if (inbound.kind === 'contact' && inbound.contactSelfVerified === false) {
+      await this.sendTo(platform, senderId, {
+        body: 'Please share your own phone number using the button below — forwarded contacts are not allowed. Or tap "🔒 Keep private".',
+        inputRequest: 'contact_or_skip',
+      });
+      return;
+    }
     const text = inbound.text?.trim().toLowerCase() ?? '';
     const keepPrivate =
       text.includes('keep private') ||
@@ -1239,6 +1562,7 @@ export class ConversationOrchestrator {
       body: sharedPhone !== undefined
         ? `Your ETA (${eta} min) and phone number have been shared with the requester. Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`
         : `Your ETA (${eta} min) has been shared with the requester (phone kept private). Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`,
+      clearKeyboard: true,
     });
 
     if (
@@ -1255,6 +1579,30 @@ export class ConversationOrchestrator {
         dialableDonorContact !== undefined
           ? `\nDonor contact: ${dialableDonorContact}`
           : '\nDonor contact: kept private by donor';
+      const reqActions: OutboundAction[] = [];
+      if (dialableDonorContact !== undefined) {
+        const waDigits = dialableDonorContact.replace(/\D/g, '');
+        if (waDigits.length >= 10) {
+          reqActions.push({
+            kind: 'generic',
+            label: `📞 Call / WhatsApp ${dialableDonorContact}`,
+            payload: '',
+            url: `https://wa.me/${waDigits}`,
+          });
+        }
+      }
+      reqActions.push(
+        {
+          kind: 'generic',
+          label: '🩸 Confirm Donation',
+          payload: `donate_confirm:${request.id}:${alert.donorId}`,
+        },
+        {
+          kind: 'generic',
+          label: 'Not donated',
+          payload: `donate_skip:${request.id}:${alert.donorId}`,
+        },
+      );
       await this.sendTo(
         request.requesterPlatform,
         request.requesterPlatformId,
@@ -1266,18 +1614,7 @@ export class ConversationOrchestrator {
             contactLine +
             `\nCommitted: ${counts.accepted} / ${request.unitsNeeded} unit(s).` +
             '\n\nOnce they donate, tap below to start their 56-day cooldown:',
-          actions: [
-            {
-              kind: 'generic',
-              label: '🩸 Confirm Donation',
-              payload: `donate_confirm:${request.id}:${alert.donorId}`,
-            },
-            {
-              kind: 'generic',
-              label: 'Not donated',
-              payload: `donate_skip:${request.id}:${alert.donorId}`,
-            },
-          ],
+          actions: reqActions,
         },
       );
     }
@@ -1315,9 +1652,70 @@ export class ConversationOrchestrator {
       return;
     }
 
-    if (verb === 'donate_skip') {
+    const alert = this.storage.alerts.findByRequestAndDonor(requestId, donorId);
+    if (alert === undefined || alert.state !== 'ACCEPTED') {
       await this.sendTo(platform, senderId, {
-        body: `Recorded: donor did not donate for ${request.id}. They remain available for future emergencies.`,
+        body: 'This action is only valid for a donor who accepted this request.',
+      });
+      return;
+    }
+
+    if (verb === 'donate_skip') {
+      const reopened = this.storage.runInTransaction(() => {
+        this.storage.alerts.save({ ...alert, state: 'DECLINED' });
+        this.storage.interactions.save({
+          id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
+          donorId,
+          requestId,
+          type: 'DECLINED',
+          createdAt: now,
+        });
+        const updatedAlerts = this.storage.alerts.listByRequest(requestId);
+        const counts = computeStatusCounts(request, updatedAlerts);
+        const nextStatus = recomputeReopenStatus(
+          request.status,
+          counts.accepted,
+          request.unitsNeeded,
+        );
+        const updatedReq: BloodRequest =
+          nextStatus !== request.status
+            ? { ...request, status: nextStatus }
+            : request;
+        if (nextStatus !== request.status) {
+          this.storage.requests.save(updatedReq);
+        }
+        return updatedReq;
+      });
+
+      let replacementNote = '';
+      if (
+        reopened.status === 'OPEN' ||
+        reopened.status === 'PARTIALLY_FULFILLED'
+      ) {
+        const hospital = this.storage.hospitals.findById(reopened.hospitalId);
+        if (hospital !== undefined) {
+          const dispatch = await this.dispatchWave(reopened, hospital, now);
+          replacementNote = ` Request status is now ${reopened.status}; ${dispatch.sentCount} replacement donor(s) alerted.`;
+        }
+      }
+
+      await this.sendTo(platform, senderId, {
+        body: `Recorded: donor did not donate for ${request.id}. They are no longer committed to this request.${replacementNote}`,
+      });
+      return;
+    }
+
+    const confirmKey = `${request.id}:${donor.id}`;
+    const minDonationCooldownEndMs =
+      alert.sentAt.getTime() + 55 * 24 * 60 * 60 * 1000;
+    if (
+      this.confirmedDonations.has(confirmKey) ||
+      (donor.status === 'cooldown' &&
+        donor.cooldownEndDate !== undefined &&
+        donor.cooldownEndDate.getTime() >= minDonationCooldownEndMs)
+    ) {
+      await this.sendTo(platform, senderId, {
+        body: `Donation for ${request.id} has already been confirmed.`,
       });
       return;
     }
@@ -1328,6 +1726,7 @@ export class ConversationOrchestrator {
       return;
     }
 
+    this.confirmedDonations.add(confirmKey);
     this.storage.donors.save(res.value);
     const until = res.value.cooldownEndDate?.toISOString().slice(0, 10) ?? '';
 
@@ -1438,19 +1837,21 @@ export class ConversationOrchestrator {
     }
 
     if (payload.startsWith('status:days:')) {
-      const days = Number.parseInt(payload.slice('status:days:'.length), 10);
+      const days = parseStrictInt(payload.slice('status:days:'.length));
       const res = setPersonalCooldown(donor, days, now);
-      if (res.ok) {
-        this.storage.donors.save(res.value);
-        await this.sendTo(platform, senderId, {
-          body: `Status set to cooldown for ${days} day(s), until ${res.value.cooldownEndDate?.toISOString().slice(0, 10)}. You will be notified automatically when it ends.`,
-        });
+      if (!res.ok) {
+        await this.sendTo(platform, senderId, { body: res.error.message });
+        return;
       }
+      this.storage.donors.save(res.value);
+      await this.sendTo(platform, senderId, {
+        body: `Status set to cooldown for ${days} day(s), until ${res.value.cooldownEndDate?.toISOString().slice(0, 10)}. You will be notified automatically when it ends.`,
+      });
       return;
     }
 
     if (payload === 'status:personal_cooldown') {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'awaiting_personal_cooldown',
         lastActivityMs: now.getTime(),
       });
@@ -1461,7 +1862,7 @@ export class ConversationOrchestrator {
     }
 
     if (payload === 'status:donation_cooldown') {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'awaiting_donation_date',
         lastActivityMs: now.getTime(),
       });
@@ -1482,7 +1883,7 @@ export class ConversationOrchestrator {
       this.sessions.delete(key);
       return;
     }
-    const days = Number.parseInt(inbound.text?.trim() ?? '', 10);
+    const days = parseStrictInt(inbound.text);
     const res = setPersonalCooldown(donor, days, now);
     if (!res.ok) {
       await this.sendTo(platform, senderId, { body: res.error.message });
@@ -1506,10 +1907,7 @@ export class ConversationOrchestrator {
       this.sessions.delete(key);
       return;
     }
-    const raw = inbound.text?.trim() ?? '';
-    const date = /^\d{4}-\d{2}-\d{2}$/.test(raw)
-      ? new Date(`${raw}T00:00:00Z`)
-      : new Date(NaN);
+    const date = parseStrictIsoDate(inbound.text ?? '');
     const res = setAvailability(donor, 'cooldown', now, date);
     if (!res.ok) {
       await this.sendTo(platform, senderId, { body: res.error.message });
@@ -1581,7 +1979,7 @@ export class ConversationOrchestrator {
       return;
     }
     if (payload === 'profile:blood') {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'profile_update_blood',
         lastActivityMs: now.getTime(),
       });
@@ -1591,7 +1989,7 @@ export class ConversationOrchestrator {
       return;
     }
     if (payload === 'profile:location') {
-      this.sessions.set(key, {
+      this.setSession(key, {
         kind: 'profile_update_location',
         lastActivityMs: now.getTime(),
       });
@@ -1643,8 +2041,7 @@ export class ConversationOrchestrator {
     if (
       inbound.kind !== 'location' ||
       inbound.location === undefined ||
-      !Number.isFinite(inbound.location.lat) ||
-      !Number.isFinite(inbound.location.lng)
+      !isValidLatLng(inbound.location.lat, inbound.location.lng)
     ) {
       await this.sendTo(platform, senderId, {
         body: 'A GPS pin is required (text names are not accepted). Tap the "📍 Share GPS location" button at the bottom of your screen.',
@@ -1660,6 +2057,7 @@ export class ConversationOrchestrator {
     this.storage.donors.save(updated);
     await this.sendTo(platform, senderId, {
       body: `Location updated to GPS pin (${loc.lat.toFixed(4)}, ${loc.lng.toFixed(4)}) — encrypted at rest.`,
+      clearKeyboard: true,
     });
   }
 
@@ -1672,6 +2070,7 @@ export class ConversationOrchestrator {
       'PENDING_APPROVAL',
       'OPEN',
       'PARTIALLY_FULFILLED',
+      'FULFILLED',
     ]);
     const closable = isCoord
       ? open
@@ -1691,11 +2090,15 @@ export class ConversationOrchestrator {
     await this.sendTo(platform, senderId, {
       title: 'Close Active Request',
       body: 'Select a request to close:',
-      actions: closable.map((r) => ({
-        kind: 'generic',
-        label: `Close ${r.id} (${renderBloodType(r.bloodType)})`,
-        payload: `close:${r.id}`,
-      })),
+      actions: closable.map((r) => {
+        const hospitalName =
+          this.storage.hospitals.findById(r.hospitalId)?.name ?? r.hospitalId;
+        return {
+          kind: 'generic',
+          label: `Close ${r.id} (${renderBloodType(r.bloodType)}, ${r.unitsNeeded}u, ${r.status} · ${hospitalName})`,
+          payload: `close:${r.id}`,
+        };
+      }),
     });
   }
 
@@ -1723,21 +2126,41 @@ export class ConversationOrchestrator {
       return;
     }
 
-    const alerts = this.storage.alerts.listByRequest(req.id);
-    const outcome = manualClose(req, alerts);
-    this.storage.requests.save(outcome.request);
-    for (const a of outcome.alerts) {
-      this.storage.alerts.save(a);
+    if (
+      req.status === 'CLOSED' ||
+      req.status === 'EXPIRED' ||
+      req.status === 'REJECTED'
+    ) {
+      await this.sendTo(platform, senderId, {
+        body: `Request ${req.id} is already ${req.status.toLowerCase()}.`,
+      });
+      return;
     }
+
+    const outcome = this.storage.runInTransaction(() => {
+      const alerts = this.storage.alerts.listByRequest(req.id);
+      const closeOutcome = manualClose(req, alerts);
+      this.storage.requests.save(closeOutcome.request);
+      for (const a of closeOutcome.alerts) {
+        this.storage.alerts.save(a);
+      }
+      return closeOutcome;
+    });
+
+    let notifiedCount = 0;
     for (const n of outcome.notifications) {
       const donor = this.storage.donors.findById(n.donorId);
       if (donor !== undefined) {
-        await this.deliverToDonor(donor, n.message);
+        const delivered = await this.deliverToDonor(donor, n.message);
+        if (delivered) notifiedCount += 1;
       }
     }
 
     await this.sendTo(platform, senderId, {
-      body: `Request ${req.id} closed. Accepted donors have been notified.`,
+      body:
+        notifiedCount > 0
+          ? `Request ${req.id} closed. ${notifiedCount} accepted donor(s) notified.`
+          : `Request ${req.id} closed. No accepted donors needed notification.`,
     });
   }
 
@@ -1745,6 +2168,12 @@ export class ConversationOrchestrator {
     platform: Platform,
     senderId: PlatformId,
   ): Promise<void> {
+    if (!this.isTrustedRequester(platform, senderId)) {
+      await this.sendTo(platform, senderId, {
+        body: 'Registry statistics are only available to verified coordinators.',
+      });
+      return;
+    }
     const coord = this.storage.coordinators.find(platform, senderId);
     const chapterScope = coord?.chapterId;
     const donors =
@@ -1767,6 +2196,7 @@ export class ConversationOrchestrator {
       chapterScope !== undefined
         ? `Chapter Stats (${chapterScope})`
         : 'Registry Stats';
+    const requestScopeLabel = chapterScope !== undefined ? ' (all hospitals)' : '';
 
     await this.sendTo(platform, senderId, {
       title: header,
@@ -1774,8 +2204,8 @@ export class ConversationOrchestrator {
         `• Registered donors: ${donors.length}\n` +
         `• Available: ${availableCount}\n` +
         `• On cooldown: ${cooldownCount}\n` +
-        `• Active / pending requests: ${activeCount}\n` +
-        `• Fulfilled requests: ${fulfilledCount}`,
+        `• Active / pending requests${requestScopeLabel}: ${activeCount}\n` +
+        `• Fulfilled requests${requestScopeLabel}: ${fulfilledCount}`,
     });
   }
 
@@ -1792,7 +2222,7 @@ export class ConversationOrchestrator {
       return;
     }
 
-    this.sessions.set(sessionKey(platform, senderId), {
+    this.setSession(sessionKey(platform, senderId), {
       kind: 'awaiting_delete_confirm',
       lastActivityMs: now.getTime(),
     });
@@ -1811,14 +2241,28 @@ export class ConversationOrchestrator {
     payload: string,
   ): Promise<void> {
     const { platform, senderId } = inbound;
-    this.sessions.delete(sessionKey(platform, senderId));
+    const key = sessionKey(platform, senderId);
+    const active = this.expireIdleSession(key, this.nowFn().getTime());
 
     if (payload === 'delete:cancel') {
+      this.sessions.delete(key);
       await this.sendTo(platform, senderId, {
         body: 'Profile deletion cancelled.',
       });
       return;
     }
+
+    if (
+      payload !== 'delete:confirm' ||
+      active?.kind !== 'awaiting_delete_confirm'
+    ) {
+      await this.sendTo(platform, senderId, {
+        body: 'Please send /delete first to confirm permanent profile deletion.',
+      });
+      return;
+    }
+
+    this.sessions.delete(key);
 
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
@@ -1828,10 +2272,63 @@ export class ConversationOrchestrator {
       return;
     }
 
-    this.storage.donors.deleteDonor(donor.id);
+    const now = this.nowFn();
+    const affectedRequests: BloodRequest[] = [];
+    this.storage.runInTransaction(() => {
+      const donorAlerts = this.storage.alerts.listByDonor(donor.id);
+      for (const a of donorAlerts) {
+        if (a.state !== 'ACCEPTED') continue;
+        const req = this.storage.requests.findById(a.requestId);
+        if (
+          req === undefined ||
+          (req.status !== 'OPEN' &&
+            req.status !== 'PARTIALLY_FULFILLED' &&
+            req.status !== 'FULFILLED')
+        ) {
+          continue;
+        }
+        const remainingAccepted = this.storage.alerts
+          .listByRequest(req.id)
+          .filter((x) => x.state === 'ACCEPTED' && x.donorId !== donor.id).length;
+        const nextStatus = recomputeReopenStatus(
+          req.status,
+          remainingAccepted,
+          req.unitsNeeded,
+        );
+        const updatedReq: BloodRequest =
+          nextStatus !== req.status ? { ...req, status: nextStatus } : req;
+        if (nextStatus !== req.status) {
+          this.storage.requests.save(updatedReq);
+        }
+        affectedRequests.push(updatedReq);
+      }
+      this.storage.donors.deleteDonor(donor.id);
+    });
+
+    for (const req of affectedRequests) {
+      const msg: OutboundMessage = {
+        title: 'Accepted donor withdrew',
+        body: `A donor who accepted request ${req.id} deleted their profile and is no longer available. Current status: ${req.status}.`,
+      };
+      if (
+        req.requesterPlatform !== undefined &&
+        req.requesterPlatformId !== undefined
+      ) {
+        await this.sendTo(req.requesterPlatform, req.requesterPlatformId, msg);
+      }
+      await this.notifyCoordinators(msg);
+      if (req.status === 'OPEN' || req.status === 'PARTIALLY_FULFILLED') {
+        const hospital = this.storage.hospitals.findById(req.hospitalId);
+        if (hospital !== undefined) {
+          await this.dispatchWave(req, hospital, now);
+        }
+      }
+    }
+
     await this.sendTo(platform, senderId, {
       title: 'Profile deleted',
       body: 'Your donor profile and all associated data have been permanently deleted.',
+      clearKeyboard: true,
     });
   }
 
@@ -1851,6 +2348,7 @@ export class ConversationOrchestrator {
           const senderId = key.slice(sep + 1);
           await this.sendTo(platform, senderId, {
             body: 'Your session expired after 15 minutes of inactivity. Partial data was discarded — start again anytime.',
+            clearKeyboard: true,
           });
         }
       }
@@ -1860,25 +2358,31 @@ export class ConversationOrchestrator {
     const sentAlerts = this.storage.alerts.listByState('SENT');
     for (const alert of sentAlerts) {
       if (!isDueForExpiry(alert, now)) continue;
-      const expiredOutcome = expireAlert(alert, now);
-      this.storage.alerts.save(expiredOutcome.alert);
-      this.storage.interactions.save({
-        id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
-        donorId: alert.donorId,
-        requestId: alert.requestId,
-        type: 'EXPIRED',
-        createdAt: now,
-      });
-      const req = this.storage.requests.findById(alert.requestId);
-      if (req !== undefined) {
-        const track = onExpire(
-          req,
-          this.storage.alerts.listByRequest(req.id),
-        );
-        if (track.statusChanged) {
-          this.storage.requests.save(track.request);
+      const expiredOutcome = this.storage.runInTransaction(() => {
+        const fresh = this.storage.alerts.findById(alert.id);
+        if (fresh === undefined || fresh.state !== 'SENT') return null;
+        const outcome = expireAlert(fresh, now);
+        this.storage.alerts.save(outcome.alert);
+        this.storage.interactions.save({
+          id: `int-${randomUUID().slice(0, 8)}` as InteractionId,
+          donorId: fresh.donorId,
+          requestId: fresh.requestId,
+          type: 'EXPIRED',
+          createdAt: now,
+        });
+        const req = this.storage.requests.findById(fresh.requestId);
+        if (req !== undefined) {
+          const track = onExpire(
+            req,
+            this.storage.alerts.listByRequest(req.id),
+          );
+          if (track.statusChanged) {
+            this.storage.requests.save(track.request);
+          }
         }
-      }
+        return outcome;
+      });
+      if (expiredOutcome === null) continue;
       const donor = this.storage.donors.findById(alert.donorId);
       if (donor !== undefined) {
         await this.deliverToDonor(donor, expiredOutcome.donorMessage);
@@ -1889,6 +2393,15 @@ export class ConversationOrchestrator {
     const activeRequests = this.storage.requests.listByStatuses(
       ACTIVE_REQUEST_STATUSES,
     );
+    const activeRequestIdSet = new Set<RequestId>(
+      activeRequests.map((r) => r.id),
+    );
+    for (const trackedReqId of this.escalationSent.keys()) {
+      if (!activeRequestIdSet.has(trackedReqId)) {
+        this.escalationSent.delete(trackedReqId);
+      }
+    }
+
     for (const req of activeRequests) {
       const reqAlerts = this.storage.alerts.listByRequest(req.id);
       const counts = computeStatusCounts(req, reqAlerts);
@@ -1925,40 +2438,92 @@ export class ConversationOrchestrator {
       if (level !== 'none') {
         notified.add(level);
         this.escalationSent.set(req.id, notified);
-        const escMsg: OutboundMessage = {
+        const hospitalName =
+          this.storage.hospitals.findById(req.hospitalId)?.name ?? 'the hospital';
+        const summary =
+          `Request ${req.id} (${renderBloodType(req.bloodType)} at ${hospitalName}): ` +
+          `${counts.accepted}/${req.unitsNeeded} unit(s) committed ` +
+          `(${counts.pending} pending, ${counts.declined} declined, ${counts.expired} expired).`;
+        const coordMsg: OutboundMessage = {
           title:
             level === 'interim_1h'
               ? '1-hour progress update'
               : '2-hour escalation notice',
           body:
-            `Request ${req.id}: ${counts.accepted}/${req.unitsNeeded} unit(s) committed ` +
-            `(${counts.pending} pending, ${counts.declined} declined, ${counts.expired} expired).` +
+            summary +
             (level === 'escalate_2h'
               ? ' Consider escalating to nearby blood banks or chapters.'
               : ''),
+          actions: [
+            {
+              kind: 'generic',
+              label: `Close ${req.id}`,
+              payload: `close:${req.id}`,
+            },
+          ],
         };
-        await this.notifyCoordinators(escMsg);
+        await this.notifyCoordinators(coordMsg);
         if (
           req.requesterPlatform !== undefined &&
           req.requesterPlatformId !== undefined
         ) {
-          await this.sendTo(req.requesterPlatform, req.requesterPlatformId, escMsg);
+          const requesterMsg: OutboundMessage = {
+            title:
+              level === 'interim_1h'
+                ? '1-hour progress update'
+                : '2-hour status update',
+            body:
+              summary +
+              (level === 'escalate_2h'
+                ? ' Our coordinators have been alerted. If you still need blood urgently, please coordinate directly with the hospital blood bank as well.'
+                : ' We are continuing to search for matching donors.'),
+            actions: [
+              {
+                kind: 'generic',
+                label: `Close ${req.id}`,
+                payload: `close:${req.id}`,
+              },
+            ],
+          };
+          await this.sendTo(
+            req.requesterPlatform,
+            req.requesterPlatformId,
+            requesterMsg,
+          );
         }
       }
     }
 
-    // 4. Expire finished cooldowns (both 56-day donation and personal X-day cooldowns).
+    // 4. Expire finished cooldowns (targeted update avoids lost-update races).
     const allDonors = this.storage.donors.listAll();
     const cooldownResult = expireCooldowns(now, allDonors);
     for (const notif of cooldownResult.notifications) {
-      const updated = cooldownResult.donors.find((d) => d.id === notif.donorId);
-      if (updated !== undefined) {
-        this.storage.donors.save(updated);
-        await this.deliverToDonor(updated, notif.message);
+      if (this.storage.donors.expireCooldown(notif.donorId)) {
+        const fresh = this.storage.donors.findById(notif.donorId);
+        if (fresh !== undefined) {
+          await this.deliverToDonor(fresh, notif.message);
+        }
       }
     }
 
-    // 5. Purge interaction history older than 90 days (Req 6.5).
+    // 5. Purge sensitive requester fields on terminal requests older than 24h.
+    const terminalRequests = this.storage.requests.listByStatuses(
+      TERMINAL_REQUEST_STATUSES,
+    );
+    for (const req of terminalRequests) {
+      if (nowMs - req.createdAt.getTime() >= SENSITIVE_PURGE_AGE_MS) {
+        if (
+          req.requesterContact !== undefined ||
+          req.requesterLocation !== undefined ||
+          req.patientRef !== undefined ||
+          req.slipPhotoFileId !== undefined
+        ) {
+          this.storage.requests.purgeSensitiveFields(req.id);
+        }
+      }
+    }
+
+    // 6. Purge interaction history older than 90 days (Req 6.5).
     this.storage.interactions.deleteOlderThan(retentionCutoff(now));
   }
 }

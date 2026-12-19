@@ -91,14 +91,14 @@ export class RequestFlowService {
     senderId: PlatformId,
     trusted: boolean,
   ): RequestFlowTransition {
-    const hospitals = this.listHospitals();
+    const hospitals = this.listHospitals().filter((h) => !h.suspended);
     if (hospitals.length === 0) {
       return {
         session: { platform, senderId, trusted, step: 'aborted' },
         messages: [
           {
-            title: 'No hospitals configured',
-            body: 'No hospitals are available right now. Please contact an admin to seed hospital locations.',
+            title: 'No hospitals available',
+            body: 'No active hospitals are available right now. Please contact a coordinator or try again later.',
           },
         ],
       };
@@ -106,7 +106,7 @@ export class RequestFlowService {
 
     return {
       session: { platform, senderId, trusted, step: 'hospital' },
-      messages: [hospitalPrompt(hospitals)],
+      messages: [hospitalPrompt(hospitals, trusted)],
     };
   }
 
@@ -179,7 +179,7 @@ export class RequestFlowService {
     session: RequestFlowSession,
     inbound: InboundMessage,
   ): RequestFlowTransition {
-    const hospitals = this.listHospitals();
+    const hospitals = this.listHospitals().filter((h) => !h.suspended);
     let chosen: Hospital | undefined;
 
     if (
@@ -197,12 +197,23 @@ export class RequestFlowService {
     }
 
     if (chosen === undefined) {
-      return { session, messages: [hospitalPrompt(hospitals)] };
+      if (hospitals.length === 0) {
+        return {
+          session: { ...session, step: 'aborted' },
+          messages: [
+            {
+              title: 'No hospitals available',
+              body: 'No active hospitals are available right now. Please try again later.',
+            },
+          ],
+        };
+      }
+      return { session, messages: [hospitalPrompt(hospitals, session.trusted)] };
     }
 
     return {
       session: { ...session, step: 'blood_type', hospitalId: chosen.id },
-      messages: [bloodTypePrompt(chosen.name)],
+      messages: [bloodTypePrompt(chosen.name, session.trusted)],
     };
   }
 
@@ -231,7 +242,7 @@ export class RequestFlowService {
 
     return {
       session: { ...session, step: 'units', bloodType: bt },
-      messages: [unitsPrompt(bt)],
+      messages: [unitsPrompt(bt, session.trusted)],
     };
   }
 
@@ -264,7 +275,7 @@ export class RequestFlowService {
 
     return {
       session: { ...session, step: 'urgency', unitsNeeded: parsed },
-      messages: [urgencyPrompt()],
+      messages: [urgencyPrompt(session.trusted)],
     };
   }
 
@@ -282,12 +293,12 @@ export class RequestFlowService {
       .toLowerCase();
 
     if (raw !== 'critical' && raw !== 'urgent' && raw !== 'routine') {
-      return { session, messages: [urgencyPrompt()] };
+      return { session, messages: [urgencyPrompt(session.trusted)] };
     }
 
     return {
       session: { ...session, step: 'requester_location', urgency: raw },
-      messages: [requesterLocationPrompt()],
+      messages: [requesterLocationPrompt(session.trusted)],
     };
   }
 
@@ -299,7 +310,11 @@ export class RequestFlowService {
       inbound.kind !== 'location' ||
       inbound.location === undefined ||
       !Number.isFinite(inbound.location.lat) ||
-      !Number.isFinite(inbound.location.lng)
+      !Number.isFinite(inbound.location.lng) ||
+      inbound.location.lat < -90 ||
+      inbound.location.lat > 90 ||
+      inbound.location.lng < -180 ||
+      inbound.location.lng > 180
     ) {
       return {
         session,
@@ -318,7 +333,7 @@ export class RequestFlowService {
         step: 'patient_ref',
         requesterLocation: inbound.location,
       },
-      messages: [patientRefPrompt()],
+      messages: [patientRefPrompt(session.trusted)],
     };
   }
 
@@ -340,7 +355,7 @@ export class RequestFlowService {
 
     return {
       session: { ...session, step: 'requester_contact', patientRef: text },
-      messages: [requesterContactPrompt()],
+      messages: [requesterContactPrompt(session.trusted)],
     };
   }
 
@@ -348,6 +363,18 @@ export class RequestFlowService {
     session: RequestFlowSession,
     inbound: InboundMessage,
   ): RequestFlowTransition {
+    if (inbound.kind === 'contact' && inbound.contactSelfVerified === false) {
+      return {
+        session,
+        messages: [
+          {
+            body: 'Please share your own phone number using the button below — forwarded contacts are not allowed (or type a callback number).',
+            inputRequest: 'contact',
+          },
+        ],
+      };
+    }
+
     const raw =
       inbound.kind === 'contact' && inbound.contactPhone !== undefined
         ? inbound.contactPhone.trim()
@@ -374,7 +401,7 @@ export class RequestFlowService {
 
     return {
       session: { ...session, step: 'slip_photo', requesterContact: raw },
-      messages: [slipPhotoPrompt()],
+      messages: [slipPhotoPrompt(session.trusted)],
     };
   }
 
@@ -411,19 +438,26 @@ export class RequestFlowService {
 
     return {
       session,
-      messages: [slipPhotoPrompt()],
+      messages: [slipPhotoPrompt(session.trusted)],
     };
   }
 }
 
-function hospitalPrompt(hospitals: readonly Hospital[]): OutboundMessage {
+function totalSteps(trusted: boolean): number {
+  return trusted ? 7 : 8;
+}
+
+function hospitalPrompt(
+  hospitals: readonly Hospital[],
+  trusted: boolean,
+): OutboundMessage {
   const actions: OutboundAction[] = hospitals.map((h) => ({
     kind: 'generic',
     label: h.name,
     payload: `req_hosp:${h.id}`,
   }));
   return {
-    title: 'Emergency Blood Request (1/6)',
+    title: `Emergency Blood Request (1/${totalSteps(trusted)})`,
     body: 'Select the hospital where the patient is admitted (send /cancel anytime):',
     actions,
   };
@@ -437,9 +471,12 @@ function bloodTypeActions(): OutboundAction[] {
   }));
 }
 
-function bloodTypePrompt(hospitalName: string): OutboundMessage {
+function bloodTypePrompt(
+  hospitalName: string,
+  trusted: boolean,
+): OutboundMessage {
   return {
-    title: 'Emergency Blood Request (2/6)',
+    title: `Emergency Blood Request (2/${totalSteps(trusted)})`,
     body: `Hospital: ${hospitalName}\nWhich blood group is needed?`,
     actions: bloodTypeActions(),
   };
@@ -453,17 +490,17 @@ function unitsActions(): OutboundAction[] {
   }));
 }
 
-function unitsPrompt(bloodType: BloodType): OutboundMessage {
+function unitsPrompt(bloodType: BloodType, trusted: boolean): OutboundMessage {
   return {
-    title: 'Emergency Blood Request (3/6)',
+    title: `Emergency Blood Request (3/${totalSteps(trusted)})`,
     body: `Blood type: ${renderBloodType(bloodType)}\nHow many units are needed? (Tap below or type ${MIN_UNITS}–${MAX_UNITS})`,
     actions: unitsActions(),
   };
 }
 
-function urgencyPrompt(): OutboundMessage {
+function urgencyPrompt(trusted: boolean): OutboundMessage {
   return {
-    title: 'Emergency Blood Request (4/6)',
+    title: `Emergency Blood Request (4/${totalSteps(trusted)})`,
     body: 'How urgent is this requirement?',
     actions: [
       { kind: 'generic', label: 'Critical', payload: 'req_urg:critical' },
@@ -473,35 +510,37 @@ function urgencyPrompt(): OutboundMessage {
   };
 }
 
-function requesterLocationPrompt(): OutboundMessage {
+function requesterLocationPrompt(trusted: boolean): OutboundMessage {
   return {
-    title: 'Emergency Blood Request (5/6)',
+    title: `Emergency Blood Request (5/${totalSteps(trusted)})`,
     body: 'Tap the "📍 Share GPS location" button at the bottom of your screen (if hidden, tap the keyboard icon in the message bar). Required to prevent duplicate/spam requests.',
     inputRequest: 'location',
   };
 }
 
-function patientRefPrompt(): OutboundMessage {
+function patientRefPrompt(trusted: boolean): OutboundMessage {
   return {
-    title: 'Emergency Blood Request (6/6)',
+    title: `Emergency Blood Request (6/${totalSteps(trusted)})`,
     body: 'Enter the patient name and/or ward number (used internally to check for duplicate requests; never sent to donors).',
+    clearKeyboard: true,
   };
 }
 
-function requesterContactPrompt(): OutboundMessage {
+function requesterContactPrompt(trusted: boolean): OutboundMessage {
   return {
-    title: 'Callback Contact Number',
+    title: `Emergency Blood Request (7/${totalSteps(trusted)})`,
     body: 'Tap "📱 Share phone number" at the bottom of your screen (or type a phone number). Shared with coordinators during approval and with donors who accept.',
     inputRequest: 'contact',
   };
 }
 
-function slipPhotoPrompt(): OutboundMessage {
+function slipPhotoPrompt(trusted: boolean): OutboundMessage {
   return {
-    title: 'Optional Verification Photo',
-    body: 'Upload a photo of the hospital blood requisition slip to speed up coordinator approval, or tap Skip.',
+    title: `Emergency Blood Request (8/${totalSteps(trusted)})`,
+    body: 'Optional: upload a photo of the hospital blood requisition slip to speed up coordinator approval, or tap Skip.',
     actions: [
       { kind: 'generic', label: 'Skip photo', payload: 'req_slip:skip' },
     ],
+    clearKeyboard: true,
   };
 }

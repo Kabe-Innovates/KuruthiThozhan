@@ -100,6 +100,8 @@ export interface RegistrationSession {
   readonly location?: Location;
   /** Recorded consent decision once the consent step completes. */
   readonly consent?: boolean;
+  /** Count of invalid contact-share submissions so far. */
+  readonly contactAttempts?: number;
   /** Count of invalid blood-type submissions so far (Req 1.4). */
   readonly bloodTypeAttempts: number;
   /** Count of invalid location submissions so far (Req 1.6). */
@@ -317,28 +319,63 @@ export class RegistrationService {
     }
   }
 
-  /** Contact step: accepts a 1-tap shared contact phone number. */
+  /** Contact step: accepts a 1-tap self-verified shared contact phone number. */
   private handleContact(
     session: RegistrationSession,
     inbound: InboundMessage,
   ): RegistrationTransition {
-    if (
-      inbound.kind === 'contact' &&
-      inbound.contactPhone !== undefined &&
-      inbound.contactPhone.trim().length > 0
-    ) {
+    if (inbound.kind === 'contact') {
+      if (inbound.contactSelfVerified === false) {
+        return {
+          session,
+          messages: [
+            {
+              title: 'Donor registration',
+              body: 'Please share your own phone number using the button below — forwarded contacts are not allowed.',
+              inputRequest: 'contact',
+            },
+          ],
+        };
+      }
+      if (
+        inbound.contactPhone !== undefined &&
+        inbound.contactPhone.trim().length > 0
+      ) {
+        return {
+          session: {
+            ...session,
+            step: 'blood_type',
+            contactPhone: inbound.contactPhone.trim(),
+          },
+          messages: [bloodTypePrompt()],
+        };
+      }
+    }
+
+    const attempts = (session.contactAttempts ?? 0) + 1;
+    if (attempts >= MAX_ATTEMPTS) {
       return {
-        session: {
-          ...session,
-          step: 'blood_type',
-          contactPhone: inbound.contactPhone.trim(),
-        },
-        messages: [bloodTypePrompt()],
+        session: { ...session, step: 'aborted', contactAttempts: attempts },
+        messages: [
+          {
+            title: 'Registration cancelled',
+            body: `We couldn't verify your phone number after ${MAX_ATTEMPTS} attempts, so registration has been cancelled. Send /start anytime to try again.`,
+            clearKeyboard: true,
+          },
+        ],
       };
     }
+
     return {
-      session,
-      messages: [contactPrompt(session.chapterId)],
+      session: { ...session, contactAttempts: attempts },
+      messages: [
+        {
+          title: 'Donor registration',
+          body:
+            `Please tap the "📱 Share phone number" button below (typed numbers cannot be verified) — attempt ${attempts}/${MAX_ATTEMPTS}.`,
+          inputRequest: 'contact',
+        },
+      ],
     };
   }
 
@@ -432,10 +469,17 @@ export class RegistrationService {
    * unresolvable names are rejected.
    */
   private resolveInboundLocation(inbound: InboundMessage): Location | null {
-    // Shared GPS coordinate — always acceptable when finite (Req 1.5).
+    // Shared GPS coordinate — always acceptable when finite and in geographic range (Req 1.5).
     if (inbound.location !== undefined) {
       const { lat, lng, name } = inbound.location;
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180
+      ) {
         return null;
       }
       return name !== undefined ? { lat, lng, name } : { lat, lng };
@@ -552,6 +596,7 @@ function bloodTypePrompt(): OutboundMessage {
     body:
       "Welcome! Let's register you as a blood donor. " +
       `What is your blood type? Valid options: ${validBloodTypeList()}.`,
+    clearKeyboard: true,
   };
 }
 
@@ -597,6 +642,7 @@ function consentPrompt(): OutboundMessage {
       'Do you consent to receive blood donation alert messages? ' +
       'Please reply Yes or No.',
     actions,
+    clearKeyboard: true,
   };
 }
 
@@ -621,6 +667,7 @@ function consentDeclinedMessage(): OutboundMessage {
     body:
       'No problem — registration was cancelled because consent is required to ' +
       'receive blood donation alerts. You can restart registration at any time.',
+    clearKeyboard: true,
   };
 }
 
@@ -631,6 +678,7 @@ function abortMessage(field: 'blood type' | 'location'): OutboundMessage {
     body:
       `We couldn't validate your ${field} after ${MAX_ATTEMPTS} attempts, so ` +
       'registration has been cancelled. You can restart registration at any time.',
+    clearKeyboard: true,
   };
 }
 
@@ -647,9 +695,8 @@ function existingAccountMessage(): OutboundMessage {
   return {
     title: 'Already registered',
     body:
-      'This account is already registered as a donor. You can update your ' +
-      'profile (blood type, location, notification preferences) or change your ' +
-      'availability instead of registering again.',
+      'This account is already registered as a donor. Use /profile to update ' +
+      'your blood type or location, or /status to change your availability.',
     actions,
   };
 }
@@ -680,8 +727,7 @@ function confirmationMessage(session: RegistrationSession): OutboundMessage {
       `• Blood type: ${bloodType}\n` +
       `• Location: ${locationLabel}\n` +
       `• Consent to alerts: ${consentLabel}\n` +
-      'To change your blood type, location, availability, or notification ' +
-      'preferences at any time, send the update command. You can also request ' +
-      'deletion of your profile whenever you like.',
+      'To update your blood type or location use /profile, to change your availability use /status, ' +
+      'and to permanently remove your data use /delete.',
   };
 }
