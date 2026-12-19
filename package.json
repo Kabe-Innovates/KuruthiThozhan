@@ -1,6 +1,6 @@
 {
   "name": "kuruthi-thozhan-monorepo",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "KuruthiThozhan (குருதித்தோழன்) — Zero-friction conversational blood donation system",
   "type": "module",
@@ -16,6 +16,6 @@
     "lint": "npm run lint --workspace=kuruthi-thozhan-telegram"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }
