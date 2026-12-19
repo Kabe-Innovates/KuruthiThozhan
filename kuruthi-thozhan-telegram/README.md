@@ -1,28 +1,23 @@
 # kuruthi-thozhan-telegram
 
-Telegram platform adapter and dispatch engine for KuruthiThozhan.
-
-## Overview
-
-This package contains the Telegram Bot platform adapter, conversation orchestrator, and pure domain matching engine for KuruthiThozhan.
+Core dispatch engine, SQLite storage, conversation orchestrator, and messaging adapters (Telegram active in v1.0.0 MVP; WhatsApp adapter ready for Phase 2).
 
 ## Components
 
-- `src/domain/`: Blood compatibility rules, Haversine spherical distance calculations, matching algorithms, and cooldown date logic.
-- `src/services/`: Application services for privacy tokenization, rate limiting, and alert lifecycle management.
-- `src/orchestrator/`: Multi-step conversation state machine for donor onboarding and alert response handling.
-- `src/adapters/`: Telegram Bot API integration handling native inline keyboards and GPS location updates.
+- `src/domain/` — Pure ABO/Rh compatibility matrix, Haversine distance, radius expansion, matching, and value/entity types.
+- `src/services/` — Deduplication, request validation, alert broadcast/lifecycle, privacy (AES-256-GCM + 90-day purge), identity hashing, profile/cooldowns, rate limits, tracking, delivery retry/failover, and hospital verification.
+- `src/orchestrator/` — Platform-agnostic FSMs for donor registration, emergency request creation, and central message routing + maintenance tick.
+- `src/storage/` — Swappable repository interfaces, SQLite adapter (`better-sqlite3`), and `seed.json` loader.
+- `src/adapters/` — `PlatformAdapter` port, Happy Eyeballs HTTPS client, `TelegramAdapter`, and `WhatsAppAdapter`.
+- `src/main.ts` — Composition root and Telegram long-polling daemon.
 
-## Directory Structure
+## Commands
 
-```text
-kuruthi-thozhan-telegram/
-├── src/
-│   ├── adapters/       # Platform adapter implementation
-│   ├── domain/         # Pure domain models and algorithms
-│   ├── orchestrator/   # Conversation state machines
-│   └── services/       # Application services
-├── package.json
-├── tsconfig.json
-└── vitest.config.ts
+```bash
+npm run typecheck --workspace=kuruthi-thozhan-telegram
+npm run build --workspace=kuruthi-thozhan-telegram
+npm test --workspace=kuruthi-thozhan-telegram
+npm run start --workspace=kuruthi-thozhan-telegram
 ```
+
+See the root [documentation](../docs/README.md) for `.env` setup, flows, and operations.

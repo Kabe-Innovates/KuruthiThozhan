@@ -1,93 +1,52 @@
 # KuruthiThozhan
 
-Conversational Emergency Blood Donation Dispatch System.
+Conversational Emergency Blood Donation Dispatch System (**v1.0.0 MVP**).
 
 ## Overview
 
-KuruthiThozhan is an emergency blood donation dispatch system designed to eliminate the friction and latency inherent in standalone mobile applications and static donor registries. Operating directly within messaging networks (Telegram and WhatsApp), the platform coordinates verified patient blood requirements with eligible nearby donors in real time.
+KuruthiThozhan coordinates emergency blood requirements with nearby compatible donors directly inside messaging apps—no separate app download required. The domain core, services, and conversation state machines sit behind a hexagonal `PlatformAdapter` port so the **v1.0.0 Telegram MVP** transitions cleanly to **WhatsApp** (campus and college hospital rollout first, external hospitals later).
 
-## Key Capabilities
+## v1.0.0 Capabilities
 
-- **Conversational Interface:** Donors and requesters interact entirely through standard messaging applications, removing the need for dedicated mobile downloads or account creation.
-- **Institutional and Community Pools:** Organizes donors into institutional chapters (College NSS/NCC units, Rotary/Lions clubs) and independent voluntary pools, ensuring high geographic donor density around medical clusters.
-- **Targeted Dispatch:** Emergency requests are matched against geographic coordinates and blood compatibility matrices, dispatching direct 1-to-1 alerts to qualified donors rather than broadcasting to public groups.
-- **State-Managed Requests:** Active requests track donor commitments and automatically transition to a locked state once required units are fulfilled, preventing outdated message propagation.
-- **Privacy by Design:** Donor coordinates and personal identifiers are tokenized and shielded during the matching phase.
-- **Eligibility and Presence Enforcement:** Built-in cooldown scheduling enforces standard medical intervals between donations, while presence toggles prevent dispatching to students away on academic breaks.
+- **Cross-Platform Unified Identity:** 1-tap contact share hashed with salt (`PHONE_HASH_SALT`) links multiple messaging accounts under one donor profile.
+- **GPS-Only Matching:** Shared GPS pins required for donors and requesters; hospital coordinates come from `seed.json`. Locations are encrypted at rest with AES-256-GCM.
+- **Trust & Anti-Spam:** Verified coordinators dispatch directly; public requests route to coordinators with optional slip photo, `📞 Call / WhatsApp` action, 24h patient soft-dedup, and 200 m non-hospital location spam clustering.
+- **Tiered Dispatch:** `EXACT` blood type first (`10 km`), `COMPATIBLE` tier after 15 minutes, expanding `+5 km` up to `50 km`. Enforces a 3 alerts/donor/24h cap (with skip counts shown) and excludes requesters from self-alerts.
+- **Consent-First Contact Exchange:** Accepting donors provide ETA and choose whether to share their phone number transiently (never stored). Requesters receive a dialable callback confirmation and confirm actual donation before the 56-day cooldown starts.
+- **Bounded Cooldowns:** Cooldown-only availability (`1–90 days`, max 3 months) with automatic reset and notification—no permanent `unavailable` state.
+- **SQLite Persistence:** `better-sqlite3` behind swappable repository interfaces, plus automated maintenance ticks (expiry, tier/radius expansion, cooldowns, 90-day interaction purge).
 
-## Architecture
+## Quick Start
 
-The system is structured using a hexagonal (ports and adapters) pattern. Core domain business logic—including compatibility mapping, spherical distance calculations, and cooldown arithmetic—is isolated from transport adapters and platform APIs.
+```bash
+npm install
+cp kuruthi-thozhan-telegram/.env.example kuruthi-thozhan-telegram/.env
+# Set TELEGRAM_BOT_TOKEN, numeric ADMIN_TELEGRAM_IDS, PHONE_HASH_SALT, LOCATION_ENC_KEY
 
-```mermaid
-flowchart TD
-    subgraph Inbound["Inbound Transports"]
-        Telegram["Telegram Platform Adapter"]
-        WhatsApp["WhatsApp Cloud API Adapter"]
-    end
-
-    subgraph Ports["Ports"]
-        PlatformPort["PlatformAdapter Interface"]
-    end
-
-    subgraph Core["Domain Core"]
-        Compatibility["Compatibility Matrix"]
-        Vicinity["Vicinity Engine"]
-        Cooldown["Cooldown Scheduler"]
-        Matcher["Dispatch Matcher"]
-    end
-
-    subgraph Application["Application Services"]
-        Orchestrator["Conversation Orchestrator"]
-        RateLimiter["Rate Limiter"]
-        Privacy["Privacy Tokenizer"]
-    end
-
-    Telegram --> PlatformPort
-    WhatsApp -.-> PlatformPort
-    PlatformPort --> Orchestrator
-    Orchestrator --> Application
-    Application --> Core
+npm run build --workspace=kuruthi-thozhan-telegram
+npm test --workspace=kuruthi-thozhan-telegram
+npm run start --workspace=kuruthi-thozhan-telegram
 ```
+
+## Documentation
+
+- [Documentation Index](./docs/README.md)
+- [Architecture and Data Model](./docs/architecture.md)
+- [Conversational Flows and Commands](./docs/flows.md)
+- [Setup and Operations](./docs/operations.md)
+- [Release Notes and Roadmap](./docs/roadmap.md)
 
 ## Repository Structure
 
 ```text
 KuruthiThozhan/
-├── kuruthi-thozhan-telegram/   # Telegram bot implementation and domain core
-├── docs/                       # System documentation and specifications
+├── kuruthi-thozhan-telegram/   # Core engine, SQLite storage, orchestrator, Telegram & WhatsApp adapters
+├── docs/                       # v1.0.0 MVP documentation
 ├── package.json                # Workspace configuration
 ├── LICENSE                     # MIT License
 └── README.md
 ```
 
-## Getting Started
-
-### Prerequisites
-
-- Node.js >= 18.0.0
-- npm >= 9.0.0
-
-### Installation
-
-Clone the repository and install workspace dependencies:
-
-```bash
-git clone git@github.com:Kabe-Innovates/KuruthiThozhan.git
-cd KuruthiThozhan
-npm install
-```
-
-## Documentation
-
-Detailed design documents, state machines, and implementation notes are available in the [`docs/`](./docs) directory:
-
-- [Problem Statement and Vision](./docs/01-problem-statement-and-vision.md)
-- [System Architecture](./docs/02-system-architecture.md)
-- [Conversational Flows and State Machines](./docs/03-conversational-flows.md)
-- [Feasibility and Viability Analysis](./docs/04-feasibility-and-viability.md)
-- [Roadmap and Task Allocation](./docs/05-mini-project-roadmap-and-tasks.md)
-
 ## License
 
-This project is distributed under the [MIT License](LICENSE).
+Distributed under the [MIT License](LICENSE).
