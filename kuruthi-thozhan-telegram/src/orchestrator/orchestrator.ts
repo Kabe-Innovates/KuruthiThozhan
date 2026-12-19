@@ -8,14 +8,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type {
-  InboundMessage,
-  OutboundAction,
-  OutboundMessage,
-  PlatformAdapter,
-  PlatformId,
-} from '../adapters/port.js';
 import { parseBloodType, renderBloodType } from '../domain/bloodType.js';
+import { compatibleDonorTypes } from '../domain/compatibility.js';
 import type {
   Alert,
   AlertId,
@@ -29,13 +23,17 @@ import type {
   RequestId,
 } from '../domain/entities.js';
 import { match, rankByTier, type MatchCandidate } from '../domain/matching.js';
-import type { Platform, RequestStatus } from '../domain/types.js';
+import type { Platform } from '../domain/types.js';
 import { distanceKm } from '../domain/vicinity.js';
-import {
-  buildAlert,
-  evaluateDispatchExpansion,
-  selectBroadcastBatchWithStats,
-} from '../services/alert.js';
+import type {
+  InboundMessage,
+  OutboundAction,
+  OutboundMessage,
+  PlatformAdapter,
+  PlatformId,
+} from '../ports/messaging.js';
+import type { StorageRepositories } from '../ports/storage.js';
+import { buildAlert, evaluateDispatchExpansion } from '../services/alert.js';
 import {
   expireAlert,
   isDueForExpiry,
@@ -44,7 +42,7 @@ import {
   recordResponse,
 } from '../services/alertLifecycle.js';
 import { deliverWithRetry } from '../services/delivery.js';
-import { hashPhone } from '../services/identity.js';
+import { hashPhone, selectRoutingPlatform } from '../services/identity.js';
 import {
   anonymizedMatchCount,
   decryptLocation,
@@ -59,7 +57,11 @@ import {
   setPersonalCooldown,
   updateProfile,
 } from '../services/profile.js';
-import { evaluateSuspension, recordLegitimacyReport } from '../services/rateLimit.js';
+import {
+  MAX_ALERTS_PER_24H,
+  evaluateSuspension,
+  recordLegitimacyReport,
+} from '../services/rateLimit.js';
 import {
   MAX_PENDING_PER_REQUESTER,
   canRequesterSubmit,
@@ -73,7 +75,33 @@ import {
   status as computeStatusCounts,
   type EscalationLevel,
 } from '../services/tracking.js';
-import type { StorageRepositories } from '../storage/repositories.js';
+import {
+  ACTIVE_REQUEST_STATUSES,
+  MAX_SESSIONS,
+  SESSION_IDLE_TIMEOUT_MS,
+  TERMINAL_PII_PURGE_MS,
+  TERMINAL_REQUEST_STATUSES,
+  formatDialablePhone,
+  isValidChapterId,
+  isValidLatLng,
+  parseCommand,
+  parseStrictInt,
+  parseStrictIsoDate,
+  recomputeReopenStatus,
+  sessionKey,
+} from './helpers.js';
+import {
+  buildCloseMenuMessage,
+  buildCooldownButtonsMessage,
+  buildCoordinatorApprovalMessage,
+  buildDeleteConfirmMessage,
+  buildEscalationMessage,
+  buildHelpMessage,
+  buildProfileMessage,
+  buildStatsMessage,
+  buildStatusMenuMessage,
+  buildWhatsAppCallAction,
+} from './presenters.js';
 import {
   RegistrationService,
   type RegistrationSession,
@@ -83,11 +111,7 @@ import {
   type RequestFlowSession,
 } from './requestFlow.js';
 
-export const SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-const MAX_SESSIONS = 5000;
-const SENSITIVE_PURGE_AGE_MS = 24 * 60 * 60 * 1000;
-const CHAPTER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
-const COMMAND_RE = /^\/([a-z]+)(?:@\w+)?(?:\s|$)/i;
+export { SESSION_IDLE_TIMEOUT_MS };
 
 type ActiveSession =
   | {
@@ -143,92 +167,8 @@ export interface OrchestratorDeps {
   readonly resolveLocation?: (name: string) => Location | null;
   readonly now?: () => Date;
   readonly retrySleep?: (ms: number) => Promise<void>;
-}
-
-const ACTIVE_REQUEST_STATUSES: readonly RequestStatus[] = [
-  'OPEN',
-  'PARTIALLY_FULFILLED',
-];
-
-const TERMINAL_REQUEST_STATUSES: readonly RequestStatus[] = [
-  'FULFILLED',
-  'CLOSED',
-  'EXPIRED',
-  'REJECTED',
-];
-
-function sessionKey(platform: Platform, senderId: PlatformId): string {
-  return `${platform}:${senderId}`;
-}
-
-/** Strict non-negative integer parsing (rejects decimals/trailing junk). */
-function parseStrictInt(raw: string | undefined): number {
-  if (raw === undefined) return NaN;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return NaN;
-  return Number(trimmed);
-}
-
-/** Strict YYYY-MM-DD UTC date parsing that rejects JS rollover (e.g. 2026-02-31). */
-function parseStrictIsoDate(raw: string): Date {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
-  if (m === null) return new Date(NaN);
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    return new Date(NaN);
-  }
-  return date;
-}
-
-function isValidLatLng(lat: number, lng: number): boolean {
-  return (
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180
-  );
-}
-
-function googleMapsUrl(lat: number, lng: number): string {
-  return `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(6)},${lng.toFixed(6)}`;
-}
-
-/** Format a phone number with leading `+` so Telegram auto-links it for 1-tap dialing. */
-function formatDialablePhone(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  const digits = trimmed.replace(/\D/g, '');
-  if (digits.length < 7 || digits.length > 15) return undefined;
-  if (trimmed.startsWith('+')) return `+${digits}`;
-  if (digits.length === 10) return `+91${digits}`;
-  return `+${digits}`;
-}
-
-/** Recompute request status from alerts for active/fulfilled requests. */
-function recomputeReopenStatus(
-  current: RequestStatus,
-  acceptedCount: number,
-  unitsNeeded: number,
-): RequestStatus {
-  if (
-    current !== 'OPEN' &&
-    current !== 'PARTIALLY_FULFILLED' &&
-    current !== 'FULFILLED'
-  ) {
-    return current;
-  }
-  if (acceptedCount >= unitsNeeded) return 'FULFILLED';
-  if (acceptedCount > 0) return 'PARTIALLY_FULFILLED';
-  return 'OPEN';
+  /** When true, donor alerts/notifications are enqueued into the durable outbox. */
+  readonly useOutbox?: boolean;
 }
 
 export class ConversationOrchestrator {
@@ -240,11 +180,10 @@ export class ConversationOrchestrator {
   private readonly resolveLocation: (name: string) => Location | null;
   private readonly nowFn: () => Date;
   private readonly retrySleep: (ms: number) => Promise<void>;
+  private readonly useOutbox: boolean;
 
   private readonly registrationService: RegistrationService;
   private readonly requestFlowService: RequestFlowService;
-  private readonly sessions = new Map<string, ActiveSession>();
-  private readonly escalationSent = new Map<RequestId, Set<EscalationLevel>>();
   private readonly confirmedDonations = new Set<string>();
 
   constructor(deps: OrchestratorDeps) {
@@ -257,6 +196,7 @@ export class ConversationOrchestrator {
     this.nowFn = deps.now ?? (() => new Date());
     this.retrySleep =
       deps.retrySleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.useOutbox = deps.useOutbox ?? false;
 
     this.registrationService = new RegistrationService({
       resolveLocation: this.resolveLocation,
@@ -271,7 +211,6 @@ export class ConversationOrchestrator {
     });
   }
 
-  /** Send a normalized message to a specific platform recipient. */
   private async sendTo(
     platform: Platform,
     recipient: PlatformId,
@@ -287,7 +226,6 @@ export class ConversationOrchestrator {
     }
   }
 
-  /** Deliver an alert/notification to a donor with retry & platform failover. */
   private async deliverToDonor(
     donor: DonorProfile,
     msg: OutboundMessage,
@@ -303,7 +241,33 @@ export class ConversationOrchestrator {
     return result.ok;
   }
 
-  /** Notify all active coordinators on a platform (or all platforms). */
+  private async enqueueOrDeliverDonor(
+    donor: DonorProfile,
+    msg: OutboundMessage,
+    now: Date,
+  ): Promise<boolean> {
+    if (this.useOutbox) {
+      const accounts = this.storage.donors.listPlatformAccounts(donor.id);
+      if (accounts.length === 0) return false;
+      const preferred = selectRoutingPlatform(donor);
+      const target =
+        (preferred !== undefined
+          ? accounts.find((a) => a.platform === preferred)
+          : undefined) ?? accounts[0]!;
+      this.storage.outbox.enqueue({
+        id: `out-${randomUUID().slice(0, 12)}`,
+        platform: target.platform,
+        recipient: target.platformId,
+        donorId: donor.id,
+        message: msg,
+        nextAttemptAt: now,
+        createdAt: now,
+      });
+      return true;
+    }
+    return this.deliverToDonor(donor, msg);
+  }
+
   private async notifyCoordinators(msg: OutboundMessage): Promise<void> {
     const coordinators = this.storage.coordinators.listActive();
     for (const coord of coordinators) {
@@ -316,25 +280,47 @@ export class ConversationOrchestrator {
     return coord !== undefined && coord.active;
   }
 
-  private setSession(key: string, session: ActiveSession): void {
-    if (!this.sessions.has(key) && this.sessions.size >= MAX_SESSIONS) {
-      const oldestKey = this.sessions.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.sessions.delete(oldestKey);
+  private getSession(key: string): ActiveSession | undefined {
+    const rec = this.storage.sessions.get(key);
+    if (rec === undefined) return undefined;
+    try {
+      const parsed = JSON.parse(rec.valueJson) as ActiveSession;
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof parsed.kind !== 'string'
+      ) {
+        this.storage.sessions.delete(key);
+        return undefined;
       }
+      return parsed;
+    } catch {
+      this.storage.sessions.delete(key);
+      return undefined;
     }
-    this.sessions.delete(key);
-    this.sessions.set(key, session);
+  }
+
+  private setSession(key: string, session: ActiveSession): void {
+    this.storage.sessions.set({
+      key,
+      valueJson: JSON.stringify(session),
+      lastActivityMs: session.lastActivityMs,
+    });
+    this.storage.sessions.evictOldest(MAX_SESSIONS);
+  }
+
+  private deleteSession(key: string): void {
+    this.storage.sessions.delete(key);
   }
 
   private expireIdleSession(
     key: string,
     nowMs: number,
   ): ActiveSession | undefined {
-    const existing = this.sessions.get(key);
+    const existing = this.getSession(key);
     if (existing === undefined) return undefined;
     if (nowMs - existing.lastActivityMs >= SESSION_IDLE_TIMEOUT_MS) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       return undefined;
     }
     return existing;
@@ -357,13 +343,14 @@ export class ConversationOrchestrator {
       platform,
       senderId,
     );
-    if (existingDonor !== undefined) {
-      if (existingDonor.lastInteractedPlatform !== platform) {
-        this.storage.donors.save({
-          ...existingDonor,
-          lastInteractedPlatform: platform,
-        });
-      }
+    if (
+      existingDonor !== undefined &&
+      existingDonor.lastInteractedPlatform !== platform
+    ) {
+      this.storage.donors.save({
+        ...existingDonor,
+        lastInteractedPlatform: platform,
+      });
     }
 
     // 1. Always handle alert & coordinator inline actions first (even mid-session).
@@ -414,13 +401,12 @@ export class ConversationOrchestrator {
     }
 
     const text = inbound.kind === 'text' ? (inbound.text?.trim() ?? '') : '';
-    const cmdMatch = COMMAND_RE.exec(text);
-    const cmd = cmdMatch?.[1]?.toLowerCase();
+    const cmd = parseCommand(text);
 
     // 2. Top-level commands always start cleanly (clearing any stale session).
     if (cmd === 'help') {
-      this.sessions.delete(key);
-      await this.sendHelp(platform, senderId);
+      this.deleteSession(key);
+      await this.sendTo(platform, senderId, buildHelpMessage());
       return;
     }
     if (cmd === 'myid') {
@@ -449,12 +435,12 @@ export class ConversationOrchestrator {
     }
 
     if (cmd === 'start') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       const rawChapter = text.split(/\s+/)[1];
       let chapterParam: string | undefined;
       if (rawChapter !== undefined) {
         if (
-          CHAPTER_ID_RE.test(rawChapter) &&
+          isValidChapterId(rawChapter) &&
           this.storage.chapters.findById(rawChapter) !== undefined
         ) {
           chapterParam = rawChapter;
@@ -482,7 +468,7 @@ export class ConversationOrchestrator {
       return;
     }
     if (cmd === 'request' || cmd === 'emergency') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       if (
         !canRequesterSubmit(
           platform,
@@ -516,32 +502,33 @@ export class ConversationOrchestrator {
       return;
     }
     if (cmd === 'status') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendStatusMenu(platform, senderId);
       return;
     }
     if (cmd === 'profile') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendProfileView(platform, senderId);
       return;
     }
     if (cmd === 'close') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendCloseMenu(platform, senderId);
       return;
     }
     if (cmd === 'stats') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendStats(platform, senderId);
       return;
     }
     if (cmd === 'delete') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendDeleteConfirm(platform, senderId, now);
       return;
     }
     if (cmd === 'cancel') {
-      const had = this.sessions.delete(key);
+      const had = this.getSession(key) !== undefined;
+      if (had) this.deleteSession(key);
       await this.sendTo(platform, senderId, {
         body: had
           ? 'Current action cancelled.'
@@ -579,13 +566,7 @@ export class ConversationOrchestrator {
         await this.advanceRequestFlow(key, active.state, inbound, now);
         break;
       case 'awaiting_eta':
-        await this.handleEtaReply(
-          key,
-          active.alertId,
-          active.requestId,
-          inbound,
-          now,
-        );
+        await this.handleEtaReply(key, active.alertId, active.requestId, inbound);
         break;
       case 'awaiting_share_contact':
         await this.handleShareContactReply(
@@ -611,7 +592,7 @@ export class ConversationOrchestrator {
       case 'awaiting_delete_confirm': {
         const lower = text.toLowerCase();
         if (lower === 'no' || lower === 'n' || lower === 'cancel') {
-          this.sessions.delete(key);
+          this.deleteSession(key);
           await this.sendTo(platform, senderId, {
             body: 'Profile deletion cancelled.',
           });
@@ -640,7 +621,7 @@ export class ConversationOrchestrator {
       transition.session.step === 'completed' ||
       transition.session.step === 'aborted'
     ) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
     } else {
       this.setSession(key, {
         kind: 'registration',
@@ -690,16 +671,15 @@ export class ConversationOrchestrator {
         }
 
         const donorId = `donor-${randomUUID().slice(0, 8)}` as DonorId;
-        const encryptedLocation = encryptLocation(
-          collected.location,
-          this.keyRef,
-          this.keyProvider,
-        );
         const donor: DonorProfile = {
           id: donorId,
           phoneHash,
           bloodType: collected.bloodType,
-          location: encryptedLocation,
+          location: encryptLocation(
+            collected.location,
+            this.keyRef,
+            this.keyProvider,
+          ),
           status: 'available',
           preferredPlatform: platform,
           lastInteractedPlatform: platform,
@@ -750,7 +730,7 @@ export class ConversationOrchestrator {
       transition.session.step === 'completed' ||
       transition.session.step === 'aborted'
     ) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
     } else {
       this.setSession(key, {
         kind: 'request',
@@ -811,10 +791,9 @@ export class ConversationOrchestrator {
     );
 
     if (!result.ok) {
-      const reasons = result.errors.map((e) => `• ${e.message}`).join('\n');
       await this.sendTo(platform, senderId, {
         title: 'Request validation failed',
-        body: reasons,
+        body: result.errors.map((e) => `• ${e.message}`).join('\n'),
         clearKeyboard: true,
       });
       return;
@@ -824,9 +803,6 @@ export class ConversationOrchestrator {
     this.storage.requests.save(request);
 
     if (result.needsApproval) {
-      const flagLine = result.flagged
-        ? `\n⚠️ Flagged: ${result.flaggedReason ?? 'Needs review'}`
-        : '';
       await this.sendTo(platform, senderId, {
         title: 'Request submitted for approval',
         body:
@@ -834,65 +810,17 @@ export class ConversationOrchestrator {
           `has been sent to verified coordinators for quick review.${result.flagged ? '\nNote: flagged for duplicate/location check.' : ''}`,
         clearKeyboard: true,
       });
-
-      const dialablePhone = formatDialablePhone(request.requesterContact);
-      const approvalActions: OutboundAction[] = [
-        {
-          kind: 'generic',
-          label: 'Approve & Dispatch',
-          payload: `coord:approve:${request.id}`,
-        },
-        {
-          kind: 'generic',
-          label: 'Reject',
-          payload: `coord:reject:${request.id}`,
-        },
-      ];
-      if (dialablePhone !== undefined) {
-        const waDigits = dialablePhone.replace(/\D/g, '');
-        if (waDigits.length >= 10) {
-          approvalActions.unshift({
-            kind: 'generic',
-            label: `📞 Call / WhatsApp ${dialablePhone}`,
-            payload: '',
-            url: `https://wa.me/${waDigits}`,
-          });
-        }
-      }
-
-      const pinLine =
-        request.requesterLocation !== undefined
-          ? `\nRequester pin: ${request.requesterLocation.lat.toFixed(4)}, ${request.requesterLocation.lng.toFixed(4)}` +
-            (hospital.location !== undefined
-              ? ` (${distanceKm(hospital.location, request.requesterLocation).toFixed(1)} km from hospital)`
-              : '') +
-            `\nMap: ${googleMapsUrl(request.requesterLocation.lat, request.requesterLocation.lng)}`
-          : '';
-
-      const approvalMsg: OutboundMessage = {
-        title: result.flagged
-          ? '⚠️ FLAGGED Blood Request — Review Required'
-          : 'New Public Blood Request — Approval Needed',
-        body:
-          `Request ID: ${request.id}\n` +
-          `Hospital: ${hospital.name}\n` +
-          `Blood Type: ${renderBloodType(request.bloodType)}\n` +
-          `Units: ${request.unitsNeeded}\n` +
-          `Urgency: ${request.urgency.toUpperCase()}\n` +
-          `Requester contact: ${dialablePhone ?? 'Not provided'}\n` +
-          `Patient/Ward (internal only): ${request.patientRef ?? 'N/A'}` +
-          pinLine +
-          flagLine,
-        ...(request.slipPhotoFileId !== undefined
-          ? { photoFileId: request.slipPhotoFileId }
-          : {}),
-        actions: approvalActions,
-      };
-      await this.notifyCoordinators(approvalMsg);
+      await this.notifyCoordinators(
+        buildCoordinatorApprovalMessage(request, hospital, {
+          flagged: result.flagged,
+          ...(result.flaggedReason !== undefined
+            ? { flaggedReason: result.flaggedReason }
+            : {}),
+        }),
+      );
       return;
     }
 
-    // Verified coordinator / hospital with no duplicate flag → dispatch immediately.
     const dispatch = await this.dispatchWave(request, hospital, now);
     const capNote =
       dispatch.skippedByCap > 0
@@ -923,9 +851,8 @@ export class ConversationOrchestrator {
       return;
     }
 
-    const parts = payload.split(':');
-    const verb = parts[1];
-    const requestId = parts[2] as RequestId | undefined;
+    const [, verb, rawRequestId] = payload.split(':');
+    const requestId = rawRequestId as RequestId | undefined;
     if (requestId === undefined) return;
 
     const req = this.storage.requests.findById(requestId);
@@ -946,6 +873,7 @@ export class ConversationOrchestrator {
         status: 'REJECTED',
         approvedBy: senderId,
       });
+      this.storage.escalations.deleteForRequest(req.id);
       await this.sendTo(platform, senderId, {
         body: `Request ${req.id} rejected.`,
       });
@@ -1010,7 +938,7 @@ export class ConversationOrchestrator {
   }
 
   /* ------------------------------------------------------------------------ */
-  /* Dispatch engine (uses domain matching, privacy, rate limit, alerts)      */
+  /* Dispatch engine (SQL pre-filter + indexed 24h cap + optional outbox)     */
   /* ------------------------------------------------------------------------ */
 
   private async dispatchWave(
@@ -1018,7 +946,7 @@ export class ConversationOrchestrator {
     hospital: Hospital,
     now: Date,
   ): Promise<{ readonly sentCount: number; readonly skippedByCap: number }> {
-    const allDonors = this.storage.donors.listAll();
+    const compatTypes = compatibleDonorTypes(request.bloodType);
     const activeRequestIds = new Set(
       this.storage.requests
         .listByStatuses(ACTIVE_REQUEST_STATUSES)
@@ -1034,7 +962,6 @@ export class ConversationOrchestrator {
       }
     }
 
-    // Exclude the requester themselves from receiving their own alert.
     const requesterDonorId =
       request.requesterPlatform !== undefined &&
       request.requesterPlatformId !== undefined
@@ -1044,12 +971,23 @@ export class ConversationOrchestrator {
           )?.id
         : undefined;
 
-    // Decrypt locations strictly inside matching computation (Req 6.1).
+    const existingAlerts = this.storage.alerts.listByRequest(request.id);
+    const excludeDonorIds = new Set<DonorId>(committedDonorIds);
+    if (requesterDonorId !== undefined) {
+      excludeDonorIds.add(requesterDonorId);
+    }
+    for (const a of existingAlerts) {
+      excludeDonorIds.add(a.donorId);
+    }
+
+    // Pre-filter in SQL so only compatible, available, consenting donors are decrypted.
+    const eligibleDonors = this.storage.donors.listEligibleByBloodTypes(
+      [...compatTypes],
+      [...excludeDonorIds],
+    );
+
     const candidates: MatchCandidate[] = [];
-    for (const donor of allDonors) {
-      if (requesterDonorId !== undefined && donor.id === requesterDonorId) {
-        continue;
-      }
+    for (const donor of eligibleDonors) {
       try {
         const location = decryptLocation(donor.location, this.keyProvider);
         candidates.push({
@@ -1064,23 +1002,51 @@ export class ConversationOrchestrator {
 
     const matched = match(request, candidates, request.currentRadiusKm, now);
     const tiered = rankByTier(matched.matches, request.bloodType);
-    const existingAlerts = this.storage.alerts.listByRequest(request.id);
-    const allAlerts = [
-      ...this.storage.alerts.listByState('SENT'),
-      ...this.storage.alerts.listByState('ACCEPTED'),
-      ...this.storage.alerts.listByState('DECLINED'),
-      ...this.storage.alerts.listByState('EXPIRED'),
-      ...this.storage.alerts.listByState('SUPERSEDED'),
-    ];
-    const { batch, skippedByCap } = selectBroadcastBatchWithStats(
-      request,
-      tiered,
-      existingAlerts,
-      allAlerts,
-      request.hospitalLocation,
-      now,
-      request.tierStage ?? 'EXACT',
-    );
+    const tierStage = request.tierStage ?? 'EXACT';
+    const alreadyAlerted = new Set<DonorId>(existingAlerts.map((a) => a.donorId));
+    const seen = new Set<DonorId>();
+
+    const rawCandidates = [
+      ...tiered.exact.map((m) => ({
+        donor: m.candidate.donor,
+        distanceKm: distanceKm(m.candidate.location, request.hospitalLocation),
+        tier: 'EXACT' as const,
+      })),
+      ...(tierStage === 'COMPATIBLE' &&
+      request.matchPreference === 'EXACT_AND_COMPATIBLE'
+        ? tiered.compatible.map((m) => ({
+            donor: m.candidate.donor,
+            distanceKm: distanceKm(
+              m.candidate.location,
+              request.hospitalLocation,
+            ),
+            tier: 'COMPATIBLE' as const,
+          }))
+        : []),
+    ].filter((c) => {
+      if (alreadyAlerted.has(c.donor.id) || seen.has(c.donor.id)) return false;
+      seen.add(c.donor.id);
+      return true;
+    });
+
+    const capSince = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const counts24h =
+      rawCandidates.length > 0
+        ? this.storage.alerts.countSinceByDonors(
+            rawCandidates.map((c) => c.donor.id),
+            capSince,
+          )
+        : new Map<DonorId, number>();
+
+    const batch: typeof rawCandidates = [];
+    let skippedByCap = 0;
+    for (const c of rawCandidates) {
+      if ((counts24h.get(c.donor.id) ?? 0) >= MAX_ALERTS_PER_24H) {
+        skippedByCap += 1;
+        continue;
+      }
+      batch.push(c);
+    }
 
     let sent = 0;
     for (const item of batch) {
@@ -1090,7 +1056,7 @@ export class ConversationOrchestrator {
         distanceKm: item.distanceKm,
       });
 
-      const ok = await this.deliverToDonor(item.donor, msg);
+      const ok = await this.enqueueOrDeliverDonor(item.donor, msg, now);
       if (ok) {
         const alert: Alert = {
           id: alertId,
@@ -1114,7 +1080,6 @@ export class ConversationOrchestrator {
 
     this.storage.requests.updateLastDispatchedAt(request.id, now);
 
-    // Privacy check: callers only ever receive anonymized counts.
     return {
       sentCount: anonymizedMatchCount(batch.slice(0, sent)),
       skippedByCap,
@@ -1131,10 +1096,9 @@ export class ConversationOrchestrator {
     now: Date,
   ): Promise<void> {
     const { platform, senderId } = inbound;
-    const parts = payload.split(':');
-    const verb = parts[0];
-    const requestId = parts[1] as RequestId | undefined;
-    const payloadDonorId = parts[2] as DonorId | undefined;
+    const [verb, rawRequestId, rawPayloadDonorId] = payload.split(':');
+    const requestId = rawRequestId as RequestId | undefined;
+    const payloadDonorId = rawPayloadDonorId as DonorId | undefined;
     if (requestId === undefined) return;
 
     // Security (IDOR fix): always derive donor identity from authenticated senderId.
@@ -1179,8 +1143,10 @@ export class ConversationOrchestrator {
       this.storage.reports.save(newReport);
       const hospital = this.storage.hospitals.findById(request.hospitalId);
       if (hospital !== undefined) {
-        const existingReports = this.storage.reports.listByHospital(hospital.id);
-        const updatedReports = recordLegitimacyReport(existingReports, newReport);
+        const updatedReports = recordLegitimacyReport(
+          this.storage.reports.listByHospital(hospital.id),
+          newReport,
+        );
         const outcome = evaluateSuspension(
           hospital,
           updatedReports,
@@ -1213,9 +1179,12 @@ export class ConversationOrchestrator {
               if (targetReq === undefined || targetReq.status === 'CLOSED') {
                 continue;
               }
-              const targetAlerts = this.storage.alerts.listByRequest(reqId);
-              const closeOutcome = manualClose(targetReq, targetAlerts);
+              const closeOutcome = manualClose(
+                targetReq,
+                this.storage.alerts.listByRequest(reqId),
+              );
               this.storage.requests.save(closeOutcome.request);
+              this.storage.escalations.deleteForRequest(reqId);
               for (const a of closeOutcome.alerts) {
                 this.storage.alerts.save(a);
               }
@@ -1228,7 +1197,7 @@ export class ConversationOrchestrator {
           for (const n of donorNotifs) {
             const targetDonor = this.storage.donors.findById(n.donorId);
             if (targetDonor !== undefined) {
-              await this.deliverToDonor(targetDonor, n.message);
+              await this.enqueueOrDeliverDonor(targetDonor, n.message, now);
             }
           }
           if (outcome.adminNotification !== undefined) {
@@ -1262,8 +1231,10 @@ export class ConversationOrchestrator {
             type: 'DECLINED',
             createdAt: now,
           });
-          const updatedAlerts = this.storage.alerts.listByRequest(requestId);
-          const track = onDecline(request, updatedAlerts);
+          const track = onDecline(
+            request,
+            this.storage.alerts.listByRequest(requestId),
+          );
           if (track.statusChanged) {
             this.storage.requests.save(track.request);
           }
@@ -1278,33 +1249,14 @@ export class ConversationOrchestrator {
           'Note: you have already accepted this request — please contact the requester or coordinator if you can no longer donate.\n\nPick a cooldown duration for future requests (no reason needed):';
       }
 
-      await this.sendTo(platform, senderId, {
-        title: 'Set Cooldown (max 3 months)',
-        body: headerText,
-        actions: [
-          { kind: 'generic', label: '7 days', payload: 'status:days:7' },
-          { kind: 'generic', label: '30 days', payload: 'status:days:30' },
-          {
-            kind: 'generic',
-            label: '56 days (donated)',
-            payload: 'status:days:56',
-          },
-          {
-            kind: 'generic',
-            label: '90 days (3 months)',
-            payload: 'status:days:90',
-          },
-          {
-            kind: 'generic',
-            label: 'Custom days (1–90)',
-            payload: 'status:personal_cooldown',
-          },
-        ],
-      });
+      await this.sendTo(
+        platform,
+        senderId,
+        buildCooldownButtonsMessage(headerText),
+      );
       return;
     }
 
-    // Late tap after request already locked / closed / expired.
     if (
       request.status === 'FULFILLED' ||
       request.status === 'CLOSED' ||
@@ -1317,7 +1269,6 @@ export class ConversationOrchestrator {
       return;
     }
 
-    // Guard double-taps & stale states before calling recordResponse (which throws on non-SENT).
     if (alert.state !== 'SENT') {
       const stateMessages: Record<Exclude<Alert['state'], 'SENT'>, string> = {
         ACCEPTED:
@@ -1347,8 +1298,10 @@ export class ConversationOrchestrator {
           type: 'DECLINED',
           createdAt: now,
         });
-        const updatedAlerts = this.storage.alerts.listByRequest(requestId);
-        const track = onDecline(request, updatedAlerts);
+        const track = onDecline(
+          request,
+          this.storage.alerts.listByRequest(requestId),
+        );
         if (track.statusChanged) {
           this.storage.requests.save(track.request);
         }
@@ -1396,6 +1349,7 @@ export class ConversationOrchestrator {
           message: OutboundMessage;
         }> = [];
         if (track.fulfilled && track.statusChanged) {
+          this.storage.escalations.deleteForRequest(requestId);
           const fulfilledOutcome = onFulfilled(track.request, updatedAlerts);
           for (const a of fulfilledOutcome.alerts) {
             this.storage.alerts.save(a);
@@ -1412,7 +1366,6 @@ export class ConversationOrchestrator {
 
       const { outcome, track, fulfilledNotifs } = acceptResult;
 
-      // Prompt donor for ETA.
       this.setSession(sessionKey(platform, senderId), {
         kind: 'awaiting_eta',
         alertId: alert.id,
@@ -1424,33 +1377,21 @@ export class ConversationOrchestrator {
         dialableReqContact !== undefined
           ? `\nRequester contact: ${dialableReqContact}`
           : '';
-      const acceptActions: OutboundAction[] = [];
-      if (dialableReqContact !== undefined) {
-        const waDigits = dialableReqContact.replace(/\D/g, '');
-        if (waDigits.length >= 10) {
-          acceptActions.push({
-            kind: 'generic',
-            label: `📞 Call / WhatsApp ${dialableReqContact}`,
-            payload: '',
-            url: `https://wa.me/${waDigits}`,
-          });
-        }
-      }
+      const waAction = buildWhatsAppCallAction(dialableReqContact);
       await this.sendTo(platform, senderId, {
         title: 'Thank you for accepting!',
         body:
           `${outcome.donorMessage.body}` +
           contactLine +
           '\n\nWhat is your estimated arrival time in minutes? (e.g., 30)',
-        ...(acceptActions.length > 0 ? { actions: acceptActions } : {}),
+        ...(waAction !== undefined ? { actions: [waAction] } : {}),
       });
 
-      // Notify unresponded donors & requester once accepted === unitsNeeded.
       if (track.fulfilled && track.statusChanged) {
         for (const n of fulfilledNotifs) {
           const target = this.storage.donors.findById(n.donorId);
           if (target !== undefined) {
-            await this.deliverToDonor(target, n.message);
+            await this.enqueueOrDeliverDonor(target, n.message, now);
           }
         }
         if (
@@ -1473,7 +1414,6 @@ export class ConversationOrchestrator {
     alertId: AlertId,
     requestId: RequestId,
     inbound: InboundMessage,
-    _now: Date,
   ): Promise<void> {
     const { platform, senderId } = inbound;
     const eta = parseStrictInt(inbound.text);
@@ -1484,14 +1424,13 @@ export class ConversationOrchestrator {
       return;
     }
 
-    this.sessions.delete(key);
+    this.deleteSession(key);
     const alert = this.storage.alerts.findById(alertId);
     const request = this.storage.requests.findById(requestId);
     if (alert === undefined || request === undefined) return;
 
     this.storage.alerts.save({ ...alert, etaMinutes: eta });
 
-    // Ask donor consent before sharing their phone contact with the requester.
     this.setSession(key, {
       kind: 'awaiting_share_contact',
       alertId,
@@ -1542,7 +1481,7 @@ export class ConversationOrchestrator {
       return;
     }
 
-    this.sessions.delete(key);
+    this.deleteSession(key);
     const alert = this.storage.alerts.findById(alertId);
     const request = this.storage.requests.findById(requestId);
     if (alert === undefined || request === undefined) return;
@@ -1559,9 +1498,10 @@ export class ConversationOrchestrator {
 
     await this.sendTo(platform, senderId, {
       title: 'Thank you!',
-      body: sharedPhone !== undefined
-        ? `Your ETA (${eta} min) and phone number have been shared with the requester. Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`
-        : `Your ETA (${eta} min) has been shared with the requester (phone kept private). Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`,
+      body:
+        sharedPhone !== undefined
+          ? `Your ETA (${eta} min) and phone number have been shared with the requester. Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`
+          : `Your ETA (${eta} min) has been shared with the requester (phone kept private). Safe travels!\n\nYour 56-day cooldown will start only after donation is confirmed.`,
       clearKeyboard: true,
     });
 
@@ -1580,17 +1520,8 @@ export class ConversationOrchestrator {
           ? `\nDonor contact: ${dialableDonorContact}`
           : '\nDonor contact: kept private by donor';
       const reqActions: OutboundAction[] = [];
-      if (dialableDonorContact !== undefined) {
-        const waDigits = dialableDonorContact.replace(/\D/g, '');
-        if (waDigits.length >= 10) {
-          reqActions.push({
-            kind: 'generic',
-            label: `📞 Call / WhatsApp ${dialableDonorContact}`,
-            payload: '',
-            url: `https://wa.me/${waDigits}`,
-          });
-        }
-      }
+      const waAction = buildWhatsAppCallAction(dialableDonorContact);
+      if (waAction !== undefined) reqActions.push(waAction);
       reqActions.push(
         {
           kind: 'generic',
@@ -1626,10 +1557,9 @@ export class ConversationOrchestrator {
     now: Date,
   ): Promise<void> {
     const { platform, senderId } = inbound;
-    const parts = payload.split(':');
-    const verb = parts[0];
-    const requestId = parts[1] as RequestId | undefined;
-    const donorId = parts[2] as DonorId | undefined;
+    const [verb, rawRequestId, rawDonorId] = payload.split(':');
+    const requestId = rawRequestId as RequestId | undefined;
+    const donorId = rawDonorId as DonorId | undefined;
     if (requestId === undefined || donorId === undefined) return;
 
     const request = this.storage.requests.findById(requestId);
@@ -1670,8 +1600,10 @@ export class ConversationOrchestrator {
           type: 'DECLINED',
           createdAt: now,
         });
-        const updatedAlerts = this.storage.alerts.listByRequest(requestId);
-        const counts = computeStatusCounts(request, updatedAlerts);
+        const counts = computeStatusCounts(
+          request,
+          this.storage.alerts.listByRequest(requestId),
+        );
         const nextStatus = recomputeReopenStatus(
           request.status,
           counts.accepted,
@@ -1735,35 +1667,19 @@ export class ConversationOrchestrator {
       body: `Thank you for confirming! Donor cooldown is now active for 56 days (until ${until}).`,
     });
 
-    await this.deliverToDonor(res.value, {
-      title: 'Thank you for donating!',
-      body: `Your donation for request ${request.id} has been confirmed. Your 56-day recovery cooldown is active until ${until}. You will be notified when you are eligible again.`,
-    });
+    await this.enqueueOrDeliverDonor(
+      res.value,
+      {
+        title: 'Thank you for donating!',
+        body: `Your donation for request ${request.id} has been confirmed. Your 56-day recovery cooldown is active until ${until}. You will be notified when you are eligible again.`,
+      },
+      now,
+    );
   }
 
   /* ------------------------------------------------------------------------ */
-  /* Donor commands: /status, /profile, /close, /stats, /delete, /help        */
+  /* Donor commands: /status, /profile, /close, /stats, /delete               */
   /* ------------------------------------------------------------------------ */
-
-  private async sendHelp(
-    platform: Platform,
-    senderId: PlatformId,
-  ): Promise<void> {
-    await this.sendTo(platform, senderId, {
-      title: 'KuruthiThozhan Commands',
-      body:
-        '• /start [chapter] — Register as a blood donor\n' +
-        '• /request — Raise an emergency blood request (alias /emergency)\n' +
-        '• /status — Set available or cooldown (1–90 days, auto-resets)\n' +
-        '• /profile — View or update your blood type / location\n' +
-        '• /close — Close an active blood request\n' +
-        '• /stats — View live registry statistics\n' +
-        '• /delete — Permanently delete your donor profile\n' +
-        '• /myid — Show your numeric chat ID (for coordinator setup)\n' +
-        '• /cancel — Cancel current step\n' +
-        '• /help — Show this message',
-    });
-  }
 
   private async sendStatusMenu(
     platform: Platform,
@@ -1776,38 +1692,7 @@ export class ConversationOrchestrator {
       });
       return;
     }
-
-    const cooldownInfo =
-      donor.status === 'cooldown' && donor.cooldownEndDate !== undefined
-        ? ` (until ${donor.cooldownEndDate.toISOString().slice(0, 10)})`
-        : '';
-
-    const actions: OutboundAction[] = [
-      { kind: 'generic', label: 'Available now', payload: 'status:available' },
-      { kind: 'generic', label: 'Cooldown: 7 days', payload: 'status:days:7' },
-      { kind: 'generic', label: 'Cooldown: 30 days', payload: 'status:days:30' },
-      {
-        kind: 'generic',
-        label: 'Cooldown: 56 days (donated)',
-        payload: 'status:days:56',
-      },
-      {
-        kind: 'generic',
-        label: 'Cooldown: 90 days (3 months)',
-        payload: 'status:days:90',
-      },
-      {
-        kind: 'generic',
-        label: 'Custom cooldown (1–90 days)',
-        payload: 'status:personal_cooldown',
-      },
-    ];
-
-    await this.sendTo(platform, senderId, {
-      title: 'Donor Availability',
-      body: `Current status: ${donor.status}${cooldownInfo}.\nSelect Available or set a cooldown up to 3 months (no reason required; resets automatically):`,
-      actions,
-    });
+    await this.sendTo(platform, senderId, buildStatusMenuMessage(donor));
   }
 
   private async handleStatusAction(
@@ -1880,7 +1765,7 @@ export class ConversationOrchestrator {
     const { platform, senderId } = inbound;
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       return;
     }
     const days = parseStrictInt(inbound.text);
@@ -1889,7 +1774,7 @@ export class ConversationOrchestrator {
       await this.sendTo(platform, senderId, { body: res.error.message });
       return;
     }
-    this.sessions.delete(key);
+    this.deleteSession(key);
     this.storage.donors.save(res.value);
     await this.sendTo(platform, senderId, {
       body: `Status set to cooldown until ${res.value.cooldownEndDate?.toISOString().slice(0, 10)}. You will be notified automatically when it ends.`,
@@ -1904,7 +1789,7 @@ export class ConversationOrchestrator {
     const { platform, senderId } = inbound;
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       return;
     }
     const date = parseStrictIsoDate(inbound.text ?? '');
@@ -1913,7 +1798,7 @@ export class ConversationOrchestrator {
       await this.sendTo(platform, senderId, { body: res.error.message });
       return;
     }
-    this.sessions.delete(key);
+    this.deleteSession(key);
     this.storage.donors.save(res.value);
     await this.sendTo(platform, senderId, {
       body: `Donation logged! 56-day cooldown active until ${res.value.cooldownEndDate?.toISOString().slice(0, 10)}.`,
@@ -1932,38 +1817,11 @@ export class ConversationOrchestrator {
       return;
     }
     const accounts = this.storage.donors.listPlatformAccounts(donor.id);
-    const chapterLine =
-      donor.chapterId !== undefined ? `\n• Chapter: ${donor.chapterId}` : '';
-    const cooldownLine =
-      donor.status === 'cooldown' && donor.cooldownEndDate !== undefined
-        ? ` (until ${donor.cooldownEndDate.toISOString().slice(0, 10)})`
-        : '';
-
-    await this.sendTo(platform, senderId, {
-      title: 'Your Donor Profile',
-      body:
-        `• Blood type: ${renderBloodType(donor.bloodType)}\n` +
-        `• Status: ${donor.status}${cooldownLine}\n` +
-        `• Linked platforms: ${accounts.map((a) => a.platform).join(', ')}` +
-        chapterLine,
-      actions: [
-        {
-          kind: 'generic',
-          label: 'Update blood type',
-          payload: 'profile:blood',
-        },
-        {
-          kind: 'generic',
-          label: 'Update location',
-          payload: 'profile:location',
-        },
-        {
-          kind: 'generic',
-          label: 'Update availability',
-          payload: 'profile:availability',
-        },
-      ],
-    });
+    await this.sendTo(
+      platform,
+      senderId,
+      buildProfileMessage(donor, accounts),
+    );
   }
 
   private async handleProfileAction(
@@ -2011,7 +1869,7 @@ export class ConversationOrchestrator {
     const { platform, senderId } = inbound;
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       return;
     }
     const parsed = inbound.text !== undefined ? parseBloodType(inbound.text) : null;
@@ -2021,7 +1879,7 @@ export class ConversationOrchestrator {
       });
       return;
     }
-    this.sessions.delete(key);
+    this.deleteSession(key);
     this.storage.donors.save({ ...donor, bloodType: parsed });
     await this.sendTo(platform, senderId, {
       body: `Blood type updated to ${renderBloodType(parsed)}.`,
@@ -2035,7 +1893,7 @@ export class ConversationOrchestrator {
     const { platform, senderId } = inbound;
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       return;
     }
     if (
@@ -2050,7 +1908,7 @@ export class ConversationOrchestrator {
       return;
     }
     const loc: Location = inbound.location;
-    this.sessions.delete(key);
+    this.deleteSession(key);
     const updated = updateProfile(donor, {
       location: encryptLocation(loc, this.keyRef, this.keyProvider),
     });
@@ -2087,25 +1945,17 @@ export class ConversationOrchestrator {
       return;
     }
 
-    await this.sendTo(platform, senderId, {
-      title: 'Close Active Request',
-      body: 'Select a request to close:',
-      actions: closable.map((r) => {
-        const hospitalName =
-          this.storage.hospitals.findById(r.hospitalId)?.name ?? r.hospitalId;
-        return {
-          kind: 'generic',
-          label: `Close ${r.id} (${renderBloodType(r.bloodType)}, ${r.unitsNeeded}u, ${r.status} · ${hospitalName})`,
-          payload: `close:${r.id}`,
-        };
-      }),
-    });
+    await this.sendTo(
+      platform,
+      senderId,
+      buildCloseMenuMessage(closable, (id) => this.storage.hospitals.findById(id)),
+    );
   }
 
   private async handleCloseAction(
     inbound: InboundMessage,
     payload: string,
-    _now: Date,
+    now: Date,
   ): Promise<void> {
     const { platform, senderId } = inbound;
     const requestId = payload.slice('close:'.length) as RequestId;
@@ -2138,9 +1988,12 @@ export class ConversationOrchestrator {
     }
 
     const outcome = this.storage.runInTransaction(() => {
-      const alerts = this.storage.alerts.listByRequest(req.id);
-      const closeOutcome = manualClose(req, alerts);
+      const closeOutcome = manualClose(
+        req,
+        this.storage.alerts.listByRequest(req.id),
+      );
       this.storage.requests.save(closeOutcome.request);
+      this.storage.escalations.deleteForRequest(req.id);
       for (const a of closeOutcome.alerts) {
         this.storage.alerts.save(a);
       }
@@ -2151,7 +2004,11 @@ export class ConversationOrchestrator {
     for (const n of outcome.notifications) {
       const donor = this.storage.donors.findById(n.donorId);
       if (donor !== undefined) {
-        const delivered = await this.deliverToDonor(donor, n.message);
+        const delivered = await this.enqueueOrDeliverDonor(
+          donor,
+          n.message,
+          now,
+        );
         if (delivered) notifiedCount += 1;
       }
     }
@@ -2180,33 +2037,26 @@ export class ConversationOrchestrator {
       chapterScope !== undefined
         ? this.storage.donors.listByChapter(chapterScope)
         : this.storage.donors.listAll();
-    const availableCount = donors.filter((d) => d.status === 'available').length;
-    const cooldownCount = donors.filter((d) => d.status === 'cooldown').length;
-
     const requests = this.storage.requests.listAll();
-    const activeCount = requests.filter(
-      (r) =>
-        r.status === 'OPEN' ||
-        r.status === 'PARTIALLY_FULFILLED' ||
-        r.status === 'PENDING_APPROVAL',
-    ).length;
-    const fulfilledCount = requests.filter((r) => r.status === 'FULFILLED').length;
 
-    const header =
-      chapterScope !== undefined
-        ? `Chapter Stats (${chapterScope})`
-        : 'Registry Stats';
-    const requestScopeLabel = chapterScope !== undefined ? ' (all hospitals)' : '';
-
-    await this.sendTo(platform, senderId, {
-      title: header,
-      body:
-        `• Registered donors: ${donors.length}\n` +
-        `• Available: ${availableCount}\n` +
-        `• On cooldown: ${cooldownCount}\n` +
-        `• Active / pending requests${requestScopeLabel}: ${activeCount}\n` +
-        `• Fulfilled requests${requestScopeLabel}: ${fulfilledCount}`,
-    });
+    await this.sendTo(
+      platform,
+      senderId,
+      buildStatsMessage({
+        ...(chapterScope !== undefined ? { chapterScope } : {}),
+        totalDonors: donors.length,
+        availableCount: donors.filter((d) => d.status === 'available').length,
+        cooldownCount: donors.filter((d) => d.status === 'cooldown').length,
+        activeRequestCount: requests.filter(
+          (r) =>
+            r.status === 'OPEN' ||
+            r.status === 'PARTIALLY_FULFILLED' ||
+            r.status === 'PENDING_APPROVAL',
+        ).length,
+        fulfilledRequestCount: requests.filter((r) => r.status === 'FULFILLED')
+          .length,
+      }),
+    );
   }
 
   private async sendDeleteConfirm(
@@ -2226,14 +2076,7 @@ export class ConversationOrchestrator {
       kind: 'awaiting_delete_confirm',
       lastActivityMs: now.getTime(),
     });
-    await this.sendTo(platform, senderId, {
-      title: 'Delete Donor Profile',
-      body: 'This permanently deletes your profile, encrypted location, platform links, and interaction history. Confirm?',
-      actions: [
-        { kind: 'generic', label: 'Confirm Delete', payload: 'delete:confirm' },
-        { kind: 'generic', label: 'Cancel', payload: 'delete:cancel' },
-      ],
-    });
+    await this.sendTo(platform, senderId, buildDeleteConfirmMessage());
   }
 
   private async handleDeleteAction(
@@ -2245,7 +2088,7 @@ export class ConversationOrchestrator {
     const active = this.expireIdleSession(key, this.nowFn().getTime());
 
     if (payload === 'delete:cancel') {
-      this.sessions.delete(key);
+      this.deleteSession(key);
       await this.sendTo(platform, senderId, {
         body: 'Profile deletion cancelled.',
       });
@@ -2262,7 +2105,7 @@ export class ConversationOrchestrator {
       return;
     }
 
-    this.sessions.delete(key);
+    this.deleteSession(key);
 
     const donor = this.storage.donors.findByPlatformAccount(platform, senderId);
     if (donor === undefined) {
@@ -2275,8 +2118,10 @@ export class ConversationOrchestrator {
     const now = this.nowFn();
     const affectedRequests: BloodRequest[] = [];
     this.storage.runInTransaction(() => {
-      const donorAlerts = this.storage.alerts.listByDonor(donor.id);
-      for (const a of donorAlerts) {
+      for (const acc of this.storage.donors.listPlatformAccounts(donor.id)) {
+        this.deleteSession(sessionKey(acc.platform, acc.platformId));
+      }
+      for (const a of this.storage.alerts.listByDonor(donor.id)) {
         if (a.state !== 'ACCEPTED') continue;
         const req = this.storage.requests.findById(a.requestId);
         if (
@@ -2337,20 +2182,22 @@ export class ConversationOrchestrator {
   /* ------------------------------------------------------------------------ */
 
   public async runMaintenanceTick(now: Date = this.nowFn()): Promise<void> {
-    // 1. Expire idle conversation sessions and notify users.
     const nowMs = now.getTime();
-    for (const [key, session] of this.sessions) {
-      if (nowMs - session.lastActivityMs >= SESSION_IDLE_TIMEOUT_MS) {
-        this.sessions.delete(key);
-        const sep = key.indexOf(':');
-        if (sep > 0) {
-          const platform = key.slice(0, sep) as Platform;
-          const senderId = key.slice(sep + 1);
-          await this.sendTo(platform, senderId, {
-            body: 'Your session expired after 15 minutes of inactivity. Partial data was discarded — start again anytime.',
-            clearKeyboard: true,
-          });
-        }
+
+    // 1. Expire idle durable conversation sessions and notify users.
+    const expiredSessions = this.storage.sessions.listExpired(
+      nowMs - SESSION_IDLE_TIMEOUT_MS,
+    );
+    for (const rec of expiredSessions) {
+      this.deleteSession(rec.key);
+      const sep = rec.key.indexOf(':');
+      if (sep > 0) {
+        const platform = rec.key.slice(0, sep) as Platform;
+        const senderId = rec.key.slice(sep + 1);
+        await this.sendTo(platform, senderId, {
+          body: 'Your session expired after 15 minutes of inactivity. Partial data was discarded — start again anytime.',
+          clearKeyboard: true,
+        });
       }
     }
 
@@ -2378,6 +2225,9 @@ export class ConversationOrchestrator {
           );
           if (track.statusChanged) {
             this.storage.requests.save(track.request);
+            if (TERMINAL_REQUEST_STATUSES.includes(track.request.status)) {
+              this.storage.escalations.deleteForRequest(req.id);
+            }
           }
         }
         return outcome;
@@ -2385,26 +2235,23 @@ export class ConversationOrchestrator {
       if (expiredOutcome === null) continue;
       const donor = this.storage.donors.findById(alert.donorId);
       if (donor !== undefined) {
-        await this.deliverToDonor(donor, expiredOutcome.donorMessage);
+        await this.enqueueOrDeliverDonor(
+          donor,
+          expiredOutcome.donorMessage,
+          now,
+        );
       }
     }
 
-    // 3. Expand unfulfilled active requests (compatible tier / +5 km up to 50 km) + 1h/2h escalation.
+    // 3. Expand unfulfilled active requests + durable 1h/2h escalation.
     const activeRequests = this.storage.requests.listByStatuses(
       ACTIVE_REQUEST_STATUSES,
     );
-    const activeRequestIdSet = new Set<RequestId>(
-      activeRequests.map((r) => r.id),
-    );
-    for (const trackedReqId of this.escalationSent.keys()) {
-      if (!activeRequestIdSet.has(trackedReqId)) {
-        this.escalationSent.delete(trackedReqId);
-      }
-    }
-
     for (const req of activeRequests) {
-      const reqAlerts = this.storage.alerts.listByRequest(req.id);
-      const counts = computeStatusCounts(req, reqAlerts);
+      const counts = computeStatusCounts(
+        req,
+        this.storage.alerts.listByRequest(req.id),
+      );
       const expansion = evaluateDispatchExpansion(req, counts.accepted, now);
       if (expansion.action !== 'none') {
         const updatedReq: BloodRequest = {
@@ -2433,75 +2280,42 @@ export class ConversationOrchestrator {
         }
       }
 
-      const notified = this.escalationSent.get(req.id) ?? new Set();
+      const rawLevels = this.storage.escalations.listLevels(req.id);
+      const notified = new Set<EscalationLevel>();
+      for (const lvl of rawLevels) {
+        if (lvl === 'interim_1h' || lvl === 'escalate_2h') {
+          notified.add(lvl);
+        }
+      }
       const level = evaluateEscalation(req, now, notified);
       if (level !== 'none') {
-        notified.add(level);
-        this.escalationSent.set(req.id, notified);
+        this.storage.escalations.markSent(req.id, level, now);
         const hospitalName =
-          this.storage.hospitals.findById(req.hospitalId)?.name ?? 'the hospital';
-        const summary =
-          `Request ${req.id} (${renderBloodType(req.bloodType)} at ${hospitalName}): ` +
-          `${counts.accepted}/${req.unitsNeeded} unit(s) committed ` +
-          `(${counts.pending} pending, ${counts.declined} declined, ${counts.expired} expired).`;
-        const coordMsg: OutboundMessage = {
-          title:
-            level === 'interim_1h'
-              ? '1-hour progress update'
-              : '2-hour escalation notice',
-          body:
-            summary +
-            (level === 'escalate_2h'
-              ? ' Consider escalating to nearby blood banks or chapters.'
-              : ''),
-          actions: [
-            {
-              kind: 'generic',
-              label: `Close ${req.id}`,
-              payload: `close:${req.id}`,
-            },
-          ],
-        };
-        await this.notifyCoordinators(coordMsg);
+          this.storage.hospitals.findById(req.hospitalId)?.name ??
+          'the hospital';
+        await this.notifyCoordinators(
+          buildEscalationMessage(req, counts, level, 'coordinator', hospitalName),
+        );
         if (
           req.requesterPlatform !== undefined &&
           req.requesterPlatformId !== undefined
         ) {
-          const requesterMsg: OutboundMessage = {
-            title:
-              level === 'interim_1h'
-                ? '1-hour progress update'
-                : '2-hour status update',
-            body:
-              summary +
-              (level === 'escalate_2h'
-                ? ' Our coordinators have been alerted. If you still need blood urgently, please coordinate directly with the hospital blood bank as well.'
-                : ' We are continuing to search for matching donors.'),
-            actions: [
-              {
-                kind: 'generic',
-                label: `Close ${req.id}`,
-                payload: `close:${req.id}`,
-              },
-            ],
-          };
           await this.sendTo(
             req.requesterPlatform,
             req.requesterPlatformId,
-            requesterMsg,
+            buildEscalationMessage(req, counts, level, 'requester', hospitalName),
           );
         }
       }
     }
 
     // 4. Expire finished cooldowns (targeted update avoids lost-update races).
-    const allDonors = this.storage.donors.listAll();
-    const cooldownResult = expireCooldowns(now, allDonors);
+    const cooldownResult = expireCooldowns(now, this.storage.donors.listAll());
     for (const notif of cooldownResult.notifications) {
       if (this.storage.donors.expireCooldown(notif.donorId)) {
         const fresh = this.storage.donors.findById(notif.donorId);
         if (fresh !== undefined) {
-          await this.deliverToDonor(fresh, notif.message);
+          await this.enqueueOrDeliverDonor(fresh, notif.message, now);
         }
       }
     }
@@ -2511,7 +2325,7 @@ export class ConversationOrchestrator {
       TERMINAL_REQUEST_STATUSES,
     );
     for (const req of terminalRequests) {
-      if (nowMs - req.createdAt.getTime() >= SENSITIVE_PURGE_AGE_MS) {
+      if (nowMs - req.createdAt.getTime() >= TERMINAL_PII_PURGE_MS) {
         if (
           req.requesterContact !== undefined ||
           req.requesterLocation !== undefined ||

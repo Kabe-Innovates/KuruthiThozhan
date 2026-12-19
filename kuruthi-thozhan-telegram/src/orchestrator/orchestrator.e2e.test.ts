@@ -161,6 +161,8 @@ function createHarness() {
 
   return {
     storage,
+    adapters,
+    keyProvider,
     sent,
     orchestrator,
     registerDonor,
@@ -669,5 +671,124 @@ describe('ConversationOrchestrator end-to-end flows', () => {
       timestamp: h.getNow(),
     });
     expect(h.sent.at(-1)?.msg.body.toLowerCase()).toContain('private dms');
+  });
+
+  it('persists sessions and escalations across orchestrator restarts and enqueues donor alerts when useOutbox is true', async () => {
+    const h = createHarness();
+    cleanups.push(h.storage);
+
+    // 1. Start /start registration on orchestratorA.
+    await h.orchestrator.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-restart-1',
+      kind: 'text',
+      text: '/start',
+      timestamp: h.getNow(),
+    });
+    await h.orchestrator.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-restart-1',
+      kind: 'contact',
+      contactPhone: '+919000000999',
+      timestamp: h.getNow(),
+    });
+    expect(h.storage.donors.listAll()).toHaveLength(0);
+
+    // 2. Construct brand-new orchestratorB backed by the SAME SQLite storage instance.
+    const orchestratorB = new ConversationOrchestrator({
+      storage: h.storage,
+      adapters: h.adapters,
+      keyProvider: h.keyProvider,
+      keyRef: 'test-key',
+      phoneHashSalt: 'test-salt',
+      now: h.getNow,
+      retrySleep: async () => {},
+    });
+
+    // Finish registration on orchestratorB -> proves session persisted durably.
+    await orchestratorB.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-restart-1',
+      kind: 'text',
+      text: 'AB-',
+      timestamp: h.getNow(),
+    });
+    await orchestratorB.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-restart-1',
+      kind: 'location',
+      location: { lat: 13.083, lng: 80.271 },
+      timestamp: h.getNow(),
+    });
+    await orchestratorB.handle({
+      platform: 'TELEGRAM',
+      senderId: 'tg-restart-1',
+      kind: 'action',
+      actionPayload: 'consent:yes',
+      timestamp: h.getNow(),
+    });
+    expect(h.storage.donors.listAll()).toHaveLength(1);
+    expect(h.storage.donors.listAll()[0]!.bloodType).toBe('AB_NEG');
+
+    // 3. Create an open request via orchestratorC with useOutbox: true ->
+    //    donor alert MUST be enqueued into storage.outbox instead of calling adapter.send directly.
+    const orchestratorOutbox = new ConversationOrchestrator({
+      storage: h.storage,
+      adapters: h.adapters,
+      keyProvider: h.keyProvider,
+      keyRef: 'test-key',
+      phoneHashSalt: 'test-salt',
+      now: h.getNow,
+      retrySleep: async () => {},
+      useOutbox: true,
+    });
+    h.sent.length = 0;
+
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '/request', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_hosp:hosp-campus', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_bt:AB_NEG', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_units:1', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'action', actionPayload: 'req_urg:critical', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'location', location: { lat: 13.0827, lng: 80.2707 }, timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: 'Ward 9 Outbox', timestamp: h.getNow() });
+    await orchestratorOutbox.handle({ platform: 'TELEGRAM', senderId: 'coord-1', kind: 'text', text: '+919888877777', timestamp: h.getNow() });
+
+    expect(
+      h.sent.filter((s) => s.recipient === 'tg-restart-1' && s.msg.alert !== undefined),
+    ).toHaveLength(0);
+    expect(h.storage.outbox.countPending()).toBe(1);
+    const dueOutbox = h.storage.outbox.listDue(h.getNow());
+    expect(dueOutbox).toHaveLength(1);
+    expect(dueOutbox[0]!.recipient).toBe('tg-restart-1');
+    expect(dueOutbox[0]!.message.alert?.bloodType).toBe('AB_NEG');
+
+    // 4. Advance 61 minutes: 1h escalation fires on orchestratorB and persists in SQLite.
+    //    (coord-1 is both coordinator and requester, so receives both audience notices.)
+    h.advanceMinutes(61);
+    h.sent.length = 0;
+    await orchestratorB.runMaintenanceTick(h.getNow());
+    const req = h.storage.requests.listAll()[0]!;
+    expect(
+      h.storage.escalations.listLevels(req.id).has('interim_1h'),
+    ).toBe(true);
+    expect(
+      h.sent.filter((s) => s.recipient === 'coord-1' && s.msg.title === '1-hour progress update'),
+    ).toHaveLength(2);
+
+    // Restart into orchestratorC -> 1h escalation MUST NOT double-fire.
+    const orchestratorC = new ConversationOrchestrator({
+      storage: h.storage,
+      adapters: h.adapters,
+      keyProvider: h.keyProvider,
+      keyRef: 'test-key',
+      phoneHashSalt: 'test-salt',
+      now: h.getNow,
+      retrySleep: async () => {},
+    });
+    h.sent.length = 0;
+    await orchestratorC.runMaintenanceTick(h.getNow());
+    expect(
+      h.sent.filter((s) => s.recipient === 'coord-1' && s.msg.title === '1-hour progress update'),
+    ).toHaveLength(0);
   });
 });
