@@ -63,6 +63,8 @@ export const MAX_LOCATION_NAME_LENGTH = 100;
  * terminal outcomes.
  */
 export type RegistrationStep =
+  /** Awaiting 1-tap phone contact share (for cross-platform identity). */
+  | 'contact'
   /** Awaiting the donor's blood type (Req 1.3, 1.4). */
   | 'blood_type'
   /** Awaiting the donor's location — GPS or city/area name (Req 1.5, 1.6). */
@@ -102,6 +104,10 @@ export interface RegistrationSession {
   readonly bloodTypeAttempts: number;
   /** Count of invalid location submissions so far (Req 1.6). */
   readonly locationAttempts: number;
+  /** Optional raw phone captured via 1-tap contact share (hashed before persistence). */
+  readonly contactPhone?: string;
+  /** Optional chapter id from `/start <chapter>`. */
+  readonly chapterId?: string;
 }
 
 /**
@@ -114,6 +120,10 @@ export interface CompletedRegistration {
   readonly location: Location;
   /** Always `true` — registration only completes on affirmative consent. */
   readonly consent: true;
+  /** Optional raw phone number captured from contact share (hash immediately). */
+  readonly contactPhone?: string;
+  /** Optional chapter affiliation from deep-link. */
+  readonly chapterId?: string;
 }
 
 /**
@@ -189,6 +199,8 @@ const NEGATIVE_REPLIES = new Set([
 export class RegistrationService {
   private readonly resolveLocation: LocationResolver;
   private readonly findExistingAccount: ExistingAccountLookup;
+  private readonly requireContact: boolean;
+  private readonly requireGpsOnly: boolean;
 
   /**
    * @param deps.resolveLocation - resolves a city/area name to a coarse
@@ -196,13 +208,21 @@ export class RegistrationService {
    * @param deps.findExistingAccount - optional lookup that detects an
    *   already-registered platform account (Req 1.9). Defaults to "no existing
    *   account" so the service is usable before identity wiring exists.
+   * @param deps.requireContact - when true, asks for a 1-tap phone contact share
+   *   first so future WhatsApp accounts unify via hashed phone.
+   * @param deps.requireGpsOnly - when true, accepts only a shared GPS pin and
+   *   rejects typed location text.
    */
   constructor(deps: {
     resolveLocation: LocationResolver;
     findExistingAccount?: ExistingAccountLookup;
+    requireContact?: boolean;
+    requireGpsOnly?: boolean;
   }) {
     this.resolveLocation = deps.resolveLocation;
     this.findExistingAccount = deps.findExistingAccount ?? (() => undefined);
+    this.requireContact = deps.requireContact ?? false;
+    this.requireGpsOnly = deps.requireGpsOnly ?? false;
   }
 
   /**
@@ -215,9 +235,14 @@ export class RegistrationService {
    *
    * @param platform - platform the donor is registering on
    * @param senderId - platform-native id of the donor
+   * @param chapterId - optional chapter id from `/start <chapter>`
    * @returns the initial {@link RegistrationTransition}
    */
-  start(platform: Platform, senderId: PlatformId): RegistrationTransition {
+  start(
+    platform: Platform,
+    senderId: PlatformId,
+    chapterId?: string,
+  ): RegistrationTransition {
     const existing = this.findExistingAccount(platform, senderId);
     if (existing !== undefined) {
       return {
@@ -227,8 +252,23 @@ export class RegistrationService {
           step: 'existing_account',
           bloodTypeAttempts: 0,
           locationAttempts: 0,
+          ...(chapterId !== undefined ? { chapterId } : {}),
         },
         messages: [existingAccountMessage()],
+      };
+    }
+
+    if (this.requireContact) {
+      return {
+        session: {
+          platform,
+          senderId,
+          step: 'contact',
+          bloodTypeAttempts: 0,
+          locationAttempts: 0,
+          ...(chapterId !== undefined ? { chapterId } : {}),
+        },
+        messages: [contactPrompt(chapterId)],
       };
     }
 
@@ -239,6 +279,7 @@ export class RegistrationService {
         step: 'blood_type',
         bloodTypeAttempts: 0,
         locationAttempts: 0,
+        ...(chapterId !== undefined ? { chapterId } : {}),
       },
       messages: [bloodTypePrompt()],
     };
@@ -260,6 +301,8 @@ export class RegistrationService {
     inbound: InboundMessage,
   ): RegistrationTransition {
     switch (session.step) {
+      case 'contact':
+        return this.handleContact(session, inbound);
       case 'blood_type':
         return this.handleBloodType(session, inbound);
       case 'location':
@@ -272,6 +315,31 @@ export class RegistrationService {
         // Terminal states accept no further input.
         return { session, messages: [] };
     }
+  }
+
+  /** Contact step: accepts a 1-tap shared contact phone number. */
+  private handleContact(
+    session: RegistrationSession,
+    inbound: InboundMessage,
+  ): RegistrationTransition {
+    if (
+      inbound.kind === 'contact' &&
+      inbound.contactPhone !== undefined &&
+      inbound.contactPhone.trim().length > 0
+    ) {
+      return {
+        session: {
+          ...session,
+          step: 'blood_type',
+          contactPhone: inbound.contactPhone.trim(),
+        },
+        messages: [bloodTypePrompt()],
+      };
+    }
+    return {
+      session,
+      messages: [contactPrompt(session.chapterId)],
+    };
   }
 
   /**
@@ -291,6 +359,12 @@ export class RegistrationService {
       bloodType: session.bloodType,
       location: session.location,
       consent: true,
+      ...(session.contactPhone !== undefined
+        ? { contactPhone: session.contactPhone }
+        : {}),
+      ...(session.chapterId !== undefined
+        ? { chapterId: session.chapterId }
+        : {}),
     };
   }
 
@@ -309,7 +383,7 @@ export class RegistrationService {
     // Valid blood type → advance to the location step (Req 1.1).
     return {
       session: { ...session, step: 'location', bloodType },
-      messages: [locationPrompt()],
+      messages: [locationPrompt(this.requireGpsOnly)],
     };
   }
 
@@ -358,10 +432,17 @@ export class RegistrationService {
    * unresolvable names are rejected.
    */
   private resolveInboundLocation(inbound: InboundMessage): Location | null {
-    // Shared GPS coordinate — always acceptable (Req 1.5).
+    // Shared GPS coordinate — always acceptable when finite (Req 1.5).
     if (inbound.location !== undefined) {
       const { lat, lng, name } = inbound.location;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return null;
+      }
       return name !== undefined ? { lat, lng, name } : { lat, lng };
+    }
+
+    if (this.requireGpsOnly) {
+      return null;
     }
 
     const raw = inbound.text?.trim();
@@ -386,7 +467,7 @@ export class RegistrationService {
     }
     return {
       session: { ...session, locationAttempts: attempts },
-      messages: [invalidLocationPrompt()],
+      messages: [invalidLocationPrompt(this.requireGpsOnly)],
     };
   }
 
@@ -449,6 +530,21 @@ function validBloodTypeList(): string {
   return BLOOD_TYPES.map(renderBloodType).join(', ');
 }
 
+/** 1-tap contact share prompt for cross-platform identity (hashed immediately). */
+function contactPrompt(chapterId?: string): OutboundMessage {
+  const welcome =
+    chapterId !== undefined
+      ? `Welcome to KuruthiThozhan! You are registering under chapter [${chapterId}].\n\n`
+      : 'Welcome to KuruthiThozhan (குருதித்தோழன்)!\n\n';
+  return {
+    title: 'Donor registration',
+    body:
+      welcome +
+      'Tap the "📱 Share phone number" button at the bottom of your screen to verify your account (if hidden, tap the keyboard icon in the message bar).\n\nYour number is hashed immediately and never stored in plaintext (this lets Telegram and WhatsApp link to one profile).',
+    inputRequest: 'contact',
+  };
+}
+
 /** First blood-type prompt (Req 1.1, 1.3). */
 function bloodTypePrompt(): OutboundMessage {
   return {
@@ -469,20 +565,24 @@ function invalidBloodTypePrompt(): OutboundMessage {
 }
 
 /** Location prompt (Req 1.5). */
-function locationPrompt(): OutboundMessage {
+function locationPrompt(gpsOnly = false): OutboundMessage {
   return {
-    body:
-      'Share your location, or type your city/area name ' +
-      `(up to ${MAX_LOCATION_NAME_LENGTH} characters).`,
+    body: gpsOnly
+      ? 'Tap the "📍 Share GPS location" button at the bottom of your screen (GPS pin required; text names are not accepted).'
+      : 'Tap the "📍 Share GPS location" button at the bottom of your screen, or type your city/area name ' +
+        `(up to ${MAX_LOCATION_NAME_LENGTH} characters).`,
+    inputRequest: 'location',
   };
 }
 
 /** Re-prompt shown after an unresolvable/too-long location (Req 1.6). */
-function invalidLocationPrompt(): OutboundMessage {
+function invalidLocationPrompt(gpsOnly = false): OutboundMessage {
   return {
-    body:
-      "We couldn't recognise that location. Please share your location or " +
-      `enter a valid city/area name (up to ${MAX_LOCATION_NAME_LENGTH} characters).`,
+    body: gpsOnly
+      ? 'A GPS pin is required (text names are not accepted). Please tap the "📍 Share GPS location" button at the bottom of your screen.'
+      : "We couldn't recognise that location. Please tap \"📍 Share GPS location\" or " +
+        `enter a valid city/area name (up to ${MAX_LOCATION_NAME_LENGTH} characters).`,
+    inputRequest: 'location',
   };
 }
 
