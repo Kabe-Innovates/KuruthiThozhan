@@ -7,455 +7,58 @@
  */
 
 import Database from 'better-sqlite3';
-import type {
-  Alert,
-  AlertId,
-  AuthToken,
-  BloodRequest,
-  Chapter,
-  Coordinator,
-  DonorId,
-  DonorProfile,
-  Hospital,
-  HospitalId,
-  InteractionId,
-  InteractionRecord,
-  InteractionType,
-  LegitimacyReport,
-  LegitimacyReportId,
-  Location,
-  PlatformAccount,
-  RequestId,
-} from '../domain/entities.js';
-import type {
-  AlertState,
-  AvailabilityStatus,
-  BloodType,
-  MatchPreference,
-  MatchTier,
-  Platform,
-  RequestStatus,
-  Urgency,
-  VerificationStatus,
-} from '../domain/types.js';
+import type { DonorId, PlatformAccount } from '../domain/entities.js';
+import type { Platform } from '../domain/types.js';
 import type {
   AlertRepository,
   BotStateRepository,
   ChapterRepository,
   CoordinatorRepository,
   DonorRepository,
+  EscalationStore,
   HospitalRepository,
   InteractionRepository,
   LegitimacyReportRepository,
+  OutboxRepository,
   RequestRepository,
+  SessionStore,
   StorageRepositories,
-} from './repositories.js';
+  StoredSessionRecord,
+} from '../ports/storage.js';
+import {
+  type AlertRow,
+  type ChapterRow,
+  type CoordinatorRow,
+  type DonorRow,
+  type HospitalRow,
+  type InteractionRow,
+  type OutboxRow,
+  type ReportRow,
+  type RequestRow,
+  mapAlert,
+  mapChapter,
+  mapCoordinator,
+  mapDonor,
+  mapHospital,
+  mapInteraction,
+  mapOutbox,
+  mapReport,
+  mapRequest,
+  toIso,
+} from './sqlite/mappers.js';
+import { applyMigrations } from './sqlite/schema.js';
 
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS chapters (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  lat REAL,
-  lng REAL,
-  location_name TEXT
-);
-
-CREATE TABLE IF NOT EXISTS hospitals (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  registration_number TEXT NOT NULL,
-  address TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  email TEXT NOT NULL,
-  verification_status TEXT NOT NULL,
-  token TEXT,
-  token_expiry TEXT,
-  suspended INTEGER NOT NULL DEFAULT 0,
-  lat REAL,
-  lng REAL,
-  location_name TEXT
-);
-
-CREATE TABLE IF NOT EXISTS coordinators (
-  platform TEXT NOT NULL,
-  platform_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  chapter_id TEXT,
-  active INTEGER NOT NULL DEFAULT 1,
-  PRIMARY KEY (platform, platform_id)
-);
-
-CREATE TABLE IF NOT EXISTS donors (
-  id TEXT PRIMARY KEY,
-  phone_hash TEXT NOT NULL UNIQUE,
-  blood_type TEXT NOT NULL,
-  location_ciphertext TEXT NOT NULL,
-  location_key_ref TEXT NOT NULL,
-  status TEXT NOT NULL,
-  cooldown_end_date TEXT,
-  preferred_platform TEXT,
-  last_interacted_platform TEXT,
-  consent INTEGER NOT NULL,
-  chapter_id TEXT
-);
-
-CREATE TABLE IF NOT EXISTS platform_accounts (
-  platform TEXT NOT NULL,
-  platform_id TEXT NOT NULL,
-  donor_id TEXT NOT NULL,
-  PRIMARY KEY (platform, platform_id),
-  FOREIGN KEY (donor_id) REFERENCES donors(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_platform_accounts_donor
-  ON platform_accounts(donor_id);
-
-CREATE TABLE IF NOT EXISTS blood_requests (
-  id TEXT PRIMARY KEY,
-  hospital_id TEXT NOT NULL,
-  blood_type TEXT NOT NULL,
-  units_needed INTEGER NOT NULL,
-  urgency TEXT NOT NULL,
-  hospital_lat REAL NOT NULL,
-  hospital_lng REAL NOT NULL,
-  hospital_location_name TEXT,
-  match_preference TEXT NOT NULL,
-  status TEXT NOT NULL,
-  current_radius_km REAL NOT NULL,
-  created_at TEXT NOT NULL,
-  requester_platform TEXT,
-  requester_platform_id TEXT,
-  requester_contact TEXT,
-  requester_lat REAL,
-  requester_lng REAL,
-  requester_location_name TEXT,
-  patient_ref TEXT,
-  slip_photo_file_id TEXT,
-  flagged_reason TEXT,
-  approved_by TEXT,
-  tier_stage TEXT,
-  last_dispatched_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_blood_requests_status
-  ON blood_requests(status);
-CREATE INDEX IF NOT EXISTS idx_blood_requests_hosp_status
-  ON blood_requests(hospital_id, status);
-CREATE INDEX IF NOT EXISTS idx_blood_requests_requester
-  ON blood_requests(requester_platform, requester_platform_id);
-CREATE INDEX IF NOT EXISTS idx_blood_requests_created
-  ON blood_requests(created_at);
-
-CREATE INDEX IF NOT EXISTS idx_donors_chapter
-  ON donors(chapter_id);
-CREATE INDEX IF NOT EXISTS idx_donors_status_cooldown
-  ON donors(status, cooldown_end_date);
-
-CREATE TABLE IF NOT EXISTS alerts (
-  id TEXT PRIMARY KEY,
-  request_id TEXT NOT NULL,
-  donor_id TEXT NOT NULL,
-  tier TEXT NOT NULL,
-  state TEXT NOT NULL,
-  sent_at TEXT NOT NULL,
-  eta_minutes INTEGER,
-  UNIQUE (request_id, donor_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_alerts_request ON alerts(request_id);
-CREATE INDEX IF NOT EXISTS idx_alerts_donor ON alerts(donor_id);
-CREATE INDEX IF NOT EXISTS idx_alerts_state ON alerts(state);
-CREATE INDEX IF NOT EXISTS idx_alerts_donor_sent ON alerts(donor_id, sent_at);
-CREATE INDEX IF NOT EXISTS idx_alerts_request_state ON alerts(request_id, state);
-
-CREATE TABLE IF NOT EXISTS interactions (
-  id TEXT PRIMARY KEY,
-  donor_id TEXT NOT NULL,
-  request_id TEXT NOT NULL,
-  type TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_interactions_donor ON interactions(donor_id);
-CREATE INDEX IF NOT EXISTS idx_interactions_request ON interactions(request_id);
-CREATE INDEX IF NOT EXISTS idx_interactions_created ON interactions(created_at);
-
-CREATE TABLE IF NOT EXISTS legitimacy_reports (
-  id TEXT PRIMARY KEY,
-  hospital_id TEXT NOT NULL,
-  donor_id TEXT NOT NULL,
-  request_id TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_reports_hospital
-  ON legitimacy_reports(hospital_id);
-CREATE INDEX IF NOT EXISTS idx_reports_hospital_created
-  ON legitimacy_reports(hospital_id, created_at);
-
-CREATE TABLE IF NOT EXISTS bot_state (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-`;
-
-function toLocation(
-  lat: number | null,
-  lng: number | null,
-  name: string | null,
-): Location | undefined {
-  if (lat === null || lng === null) return undefined;
-  return name !== null ? { lat, lng, name } : { lat, lng };
+interface SessionRow {
+  key: string;
+  value_json: string;
+  last_activity_ms: number;
 }
 
-function toIso(date: Date | undefined): string | null {
-  return date !== undefined ? date.toISOString() : null;
-}
-
-function fromIso(raw: string | null): Date | undefined {
-  return raw !== null ? new Date(raw) : undefined;
-}
-
-interface DonorRow {
-  id: string;
-  phone_hash: string;
-  blood_type: string;
-  location_ciphertext: string;
-  location_key_ref: string;
-  status: string;
-  cooldown_end_date: string | null;
-  preferred_platform: string | null;
-  last_interacted_platform: string | null;
-  consent: number;
-  chapter_id: string | null;
-}
-
-function mapDonor(row: DonorRow): DonorProfile {
-  const cooldownEndDate = fromIso(row.cooldown_end_date);
+function mapSession(row: SessionRow): StoredSessionRecord {
   return {
-    id: row.id as DonorId,
-    phoneHash: row.phone_hash,
-    bloodType: row.blood_type as BloodType,
-    location: {
-      ciphertext: row.location_ciphertext,
-      keyRef: row.location_key_ref,
-    },
-    status: row.status as AvailabilityStatus,
-    ...(cooldownEndDate !== undefined ? { cooldownEndDate } : {}),
-    ...(row.preferred_platform !== null
-      ? { preferredPlatform: row.preferred_platform as Platform }
-      : {}),
-    ...(row.last_interacted_platform !== null
-      ? { lastInteractedPlatform: row.last_interacted_platform as Platform }
-      : {}),
-    consent: row.consent === 1,
-    ...(row.chapter_id !== null ? { chapterId: row.chapter_id } : {}),
-  };
-}
-
-interface HospitalRow {
-  id: string;
-  name: string;
-  registration_number: string;
-  address: string;
-  phone: string;
-  email: string;
-  verification_status: string;
-  token: string | null;
-  token_expiry: string | null;
-  suspended: number;
-  lat: number | null;
-  lng: number | null;
-  location_name: string | null;
-}
-
-function mapHospital(row: HospitalRow): Hospital {
-  const tokenExpiry = fromIso(row.token_expiry);
-  const location = toLocation(row.lat, row.lng, row.location_name);
-  return {
-    id: row.id as HospitalId,
-    name: row.name,
-    registrationNumber: row.registration_number,
-    address: row.address,
-    phone: row.phone,
-    email: row.email,
-    verificationStatus: row.verification_status as VerificationStatus,
-    ...(row.token !== null ? { token: row.token as AuthToken } : {}),
-    ...(tokenExpiry !== undefined ? { tokenExpiry } : {}),
-    suspended: row.suspended === 1,
-    ...(location !== undefined ? { location } : {}),
-  };
-}
-
-interface ChapterRow {
-  id: string;
-  name: string;
-  lat: number | null;
-  lng: number | null;
-  location_name: string | null;
-}
-
-function mapChapter(row: ChapterRow): Chapter {
-  const location = toLocation(row.lat, row.lng, row.location_name);
-  return {
-    id: row.id,
-    name: row.name,
-    ...(location !== undefined ? { location } : {}),
-  };
-}
-
-interface CoordinatorRow {
-  platform: string;
-  platform_id: string;
-  name: string;
-  chapter_id: string | null;
-  active: number;
-}
-
-function mapCoordinator(row: CoordinatorRow): Coordinator {
-  return {
-    platform: row.platform as Platform,
-    platformId: row.platform_id,
-    name: row.name,
-    ...(row.chapter_id !== null ? { chapterId: row.chapter_id } : {}),
-    active: row.active === 1,
-  };
-}
-
-interface RequestRow {
-  id: string;
-  hospital_id: string;
-  blood_type: string;
-  units_needed: number;
-  urgency: string;
-  hospital_lat: number;
-  hospital_lng: number;
-  hospital_location_name: string | null;
-  match_preference: string;
-  status: string;
-  current_radius_km: number;
-  created_at: string;
-  requester_platform: string | null;
-  requester_platform_id: string | null;
-  requester_contact: string | null;
-  requester_lat: number | null;
-  requester_lng: number | null;
-  requester_location_name: string | null;
-  patient_ref: string | null;
-  slip_photo_file_id: string | null;
-  flagged_reason: string | null;
-  approved_by: string | null;
-  tier_stage: string | null;
-  last_dispatched_at: string | null;
-}
-
-function mapRequest(row: RequestRow): BloodRequest {
-  const hospitalLocation: Location =
-    row.hospital_location_name !== null
-      ? {
-          lat: row.hospital_lat,
-          lng: row.hospital_lng,
-          name: row.hospital_location_name,
-        }
-      : { lat: row.hospital_lat, lng: row.hospital_lng };
-  const requesterLocation = toLocation(
-    row.requester_lat,
-    row.requester_lng,
-    row.requester_location_name,
-  );
-  const lastDispatchedAt = fromIso(row.last_dispatched_at);
-
-  return {
-    id: row.id as RequestId,
-    hospitalId: row.hospital_id as HospitalId,
-    bloodType: row.blood_type as BloodType,
-    unitsNeeded: row.units_needed,
-    urgency: row.urgency as Urgency,
-    hospitalLocation,
-    matchPreference: row.match_preference as MatchPreference,
-    status: row.status as RequestStatus,
-    currentRadiusKm: row.current_radius_km,
-    createdAt: new Date(row.created_at),
-    ...(row.requester_platform !== null
-      ? { requesterPlatform: row.requester_platform as Platform }
-      : {}),
-    ...(row.requester_platform_id !== null
-      ? { requesterPlatformId: row.requester_platform_id }
-      : {}),
-    ...(row.requester_contact !== null
-      ? { requesterContact: row.requester_contact }
-      : {}),
-    ...(requesterLocation !== undefined ? { requesterLocation } : {}),
-    ...(row.patient_ref !== null ? { patientRef: row.patient_ref } : {}),
-    ...(row.slip_photo_file_id !== null
-      ? { slipPhotoFileId: row.slip_photo_file_id }
-      : {}),
-    ...(row.flagged_reason !== null
-      ? { flaggedReason: row.flagged_reason }
-      : {}),
-    ...(row.approved_by !== null ? { approvedBy: row.approved_by } : {}),
-    ...(row.tier_stage !== null ? { tierStage: row.tier_stage as MatchTier } : {}),
-    ...(lastDispatchedAt !== undefined ? { lastDispatchedAt } : {}),
-  };
-}
-
-interface AlertRow {
-  id: string;
-  request_id: string;
-  donor_id: string;
-  tier: string;
-  state: string;
-  sent_at: string;
-  eta_minutes: number | null;
-}
-
-function mapAlert(row: AlertRow): Alert {
-  return {
-    id: row.id as AlertId,
-    requestId: row.request_id as RequestId,
-    donorId: row.donor_id as DonorId,
-    tier: row.tier as MatchTier,
-    state: row.state as AlertState,
-    sentAt: new Date(row.sent_at),
-    ...(row.eta_minutes !== null ? { etaMinutes: row.eta_minutes } : {}),
-  };
-}
-
-interface InteractionRow {
-  id: string;
-  donor_id: string;
-  request_id: string;
-  type: string;
-  created_at: string;
-}
-
-function mapInteraction(row: InteractionRow): InteractionRecord {
-  return {
-    id: row.id as InteractionId,
-    donorId: row.donor_id as DonorId,
-    requestId: row.request_id as RequestId,
-    type: row.type as InteractionType,
-    createdAt: new Date(row.created_at),
-  };
-}
-
-interface ReportRow {
-  id: string;
-  hospital_id: string;
-  donor_id: string;
-  request_id: string | null;
-  created_at: string;
-}
-
-function mapReport(row: ReportRow): LegitimacyReport {
-  return {
-    id: row.id as LegitimacyReportId,
-    hospitalId: row.hospital_id as HospitalId,
-    donorId: row.donor_id as DonorId,
-    ...(row.request_id !== null
-      ? { requestId: row.request_id as RequestId }
-      : {}),
-    createdAt: new Date(row.created_at),
+    key: row.key,
+    valueJson: row.value_json,
+    lastActivityMs: row.last_activity_ms,
   };
 }
 
@@ -468,32 +71,7 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
-  db.exec(SCHEMA_SQL);
-
-  // Deduplicate any legacy legitimacy_reports rows before enforcing the unique index.
-  db.exec(`
-    DELETE FROM legitimacy_reports
-    WHERE request_id IS NOT NULL
-      AND donor_id != 'deleted'
-      AND rowid NOT IN (
-        SELECT MIN(rowid)
-        FROM legitimacy_reports
-        WHERE request_id IS NOT NULL
-          AND donor_id != 'deleted'
-        GROUP BY hospital_id, donor_id, request_id
-      );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_unique
-      ON legitimacy_reports(hospital_id, donor_id, request_id)
-      WHERE request_id IS NOT NULL AND donor_id != 'deleted';
-  `);
-
-  // Additive migration for existing databases created before requester_contact.
-  const reqCols = db
-    .prepare('PRAGMA table_info(blood_requests)')
-    .all() as { name: string }[];
-  if (!reqCols.some((c) => c.name === 'requester_contact')) {
-    db.exec('ALTER TABLE blood_requests ADD COLUMN requester_contact TEXT');
-  }
+  applyMigrations(db);
 
   const donors: DonorRepository = {
     save(donor) {
@@ -560,6 +138,22 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
         .all(chapterId) as DonorRow[];
       return rows.map(mapDonor);
     },
+    listEligibleByBloodTypes(bloodTypes, excludeDonorIds) {
+      if (bloodTypes.length === 0) return [];
+      const btPlaceholders = bloodTypes.map(() => '?').join(', ');
+      const params: unknown[] = [...bloodTypes];
+      let sql = `SELECT * FROM donors
+                 WHERE status = 'available'
+                   AND consent = 1
+                   AND blood_type IN (${btPlaceholders})`;
+      if (excludeDonorIds !== undefined && excludeDonorIds.length > 0) {
+        const exPlaceholders = excludeDonorIds.map(() => '?').join(', ');
+        sql += ` AND id NOT IN (${exPlaceholders})`;
+        params.push(...excludeDonorIds);
+      }
+      const rows = db.prepare(sql).all(...params) as DonorRow[];
+      return rows.map(mapDonor);
+    },
     linkPlatformAccount(account: PlatformAccount) {
       db.prepare(
         `INSERT INTO platform_accounts (platform, platform_id, donor_id)
@@ -602,6 +196,9 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
       const tx = db.transaction((id: string) => {
         db.prepare('DELETE FROM interactions WHERE donor_id = ?').run(id);
         db.prepare('DELETE FROM alerts WHERE donor_id = ?').run(id);
+        db.prepare(
+          "DELETE FROM outbox WHERE donor_id = ? AND status = 'PENDING'",
+        ).run(id);
         db.prepare(
           "UPDATE legitimacy_reports SET donor_id = 'deleted' WHERE donor_id = ?",
         ).run(id);
@@ -918,6 +515,26 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
         .all(state) as AlertRow[];
       return rows.map(mapAlert);
     },
+    countSinceByDonors(donorIds, since) {
+      const counts = new Map<DonorId, number>();
+      if (donorIds.length === 0) return counts;
+      const placeholders = donorIds.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT donor_id, COUNT(*) AS cnt
+           FROM alerts
+           WHERE sent_at >= ? AND donor_id IN (${placeholders})
+           GROUP BY donor_id`,
+        )
+        .all(since.toISOString(), ...donorIds) as {
+        donor_id: string;
+        cnt: number;
+      }[];
+      for (const row of rows) {
+        counts.set(row.donor_id as DonorId, row.cnt);
+      }
+      return counts;
+    },
   };
 
   const interactions: InteractionRepository = {
@@ -1031,6 +648,160 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
     },
   };
 
+  const sessions: SessionStore = {
+    get(key) {
+      const row = db
+        .prepare(
+          'SELECT key, value_json, last_activity_ms FROM sessions WHERE key = ?',
+        )
+        .get(key) as SessionRow | undefined;
+      return row !== undefined ? mapSession(row) : undefined;
+    },
+    set(record) {
+      db.prepare(
+        `INSERT INTO sessions (key, value_json, last_activity_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           last_activity_ms = excluded.last_activity_ms`,
+      ).run(record.key, record.valueJson, record.lastActivityMs);
+    },
+    delete(key) {
+      db.prepare('DELETE FROM sessions WHERE key = ?').run(key);
+    },
+    listExpired(cutoffMs) {
+      const rows = db
+        .prepare(
+          `SELECT key, value_json, last_activity_ms
+           FROM sessions
+           WHERE last_activity_ms <= ?
+           ORDER BY last_activity_ms ASC`,
+        )
+        .all(cutoffMs) as SessionRow[];
+      return rows.map(mapSession);
+    },
+    count() {
+      const row = db
+        .prepare('SELECT COUNT(*) AS cnt FROM sessions')
+        .get() as { cnt: number };
+      return row.cnt;
+    },
+    evictOldest(maxEntries) {
+      const tx = db.transaction((limit: number) => {
+        const cap = Math.max(0, limit);
+        const row = db
+          .prepare('SELECT COUNT(*) AS cnt FROM sessions')
+          .get() as { cnt: number };
+        const excess = row.cnt - cap;
+        if (excess <= 0) return 0;
+        const result = db
+          .prepare(
+            `DELETE FROM sessions
+             WHERE key IN (
+               SELECT key FROM sessions
+               ORDER BY last_activity_ms ASC, key ASC
+               LIMIT ?
+             )`,
+          )
+          .run(excess);
+        return result.changes;
+      });
+      return tx(maxEntries);
+    },
+  };
+
+  const escalations: EscalationStore = {
+    listLevels(requestId) {
+      const rows = db
+        .prepare(
+          'SELECT level FROM request_escalations WHERE request_id = ?',
+        )
+        .all(requestId) as { level: string }[];
+      return new Set(rows.map((r) => r.level));
+    },
+    markSent(requestId, level, sentAt) {
+      db.prepare(
+        `INSERT INTO request_escalations (request_id, level, sent_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(request_id, level) DO NOTHING`,
+      ).run(requestId, level, sentAt.toISOString());
+    },
+    deleteForRequest(requestId) {
+      db.prepare('DELETE FROM request_escalations WHERE request_id = ?').run(
+        requestId,
+      );
+    },
+  };
+
+  const outbox: OutboxRepository = {
+    enqueue(msg) {
+      db.prepare(
+        `INSERT INTO outbox (
+          id, platform, recipient, donor_id, message_json,
+          status, attempts, next_attempt_at, last_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, NULL, ?)
+        ON CONFLICT(id) DO NOTHING`,
+      ).run(
+        msg.id,
+        msg.platform,
+        msg.recipient,
+        msg.donorId ?? null,
+        JSON.stringify(msg.message),
+        msg.nextAttemptAt.toISOString(),
+        msg.createdAt.toISOString(),
+      );
+    },
+    listDue(now, limit = 25) {
+      const rows = db
+        .prepare(
+          `SELECT * FROM outbox
+           WHERE status = 'PENDING' AND next_attempt_at <= ?
+           ORDER BY next_attempt_at ASC, created_at ASC
+           LIMIT ?`,
+        )
+        .all(now.toISOString(), limit) as OutboxRow[];
+      return rows.map(mapOutbox);
+    },
+    markSent(id) {
+      db.prepare(
+        "UPDATE outbox SET status = 'SENT', last_error = NULL WHERE id = ?",
+      ).run(id);
+    },
+    markRetry(id, attempts, nextAttemptAt, error) {
+      db.prepare(
+        `UPDATE outbox
+         SET status = 'PENDING',
+             attempts = ?,
+             next_attempt_at = ?,
+             last_error = ?
+         WHERE id = ?`,
+      ).run(attempts, nextAttemptAt.toISOString(), error, id);
+    },
+    markFailed(id, attempts, error) {
+      db.prepare(
+        `UPDATE outbox
+         SET status = 'FAILED',
+             attempts = ?,
+             last_error = ?
+         WHERE id = ?`,
+      ).run(attempts, error, id);
+    },
+    countPending() {
+      const row = db
+        .prepare("SELECT COUNT(*) AS cnt FROM outbox WHERE status = 'PENDING'")
+        .get() as { cnt: number };
+      return row.cnt;
+    },
+    purgeCompletedOlderThan(cutoff) {
+      const result = db
+        .prepare(
+          "DELETE FROM outbox WHERE status IN ('SENT', 'FAILED') AND created_at <= ?",
+        )
+        .run(cutoff.toISOString());
+      return result.changes;
+    },
+  };
+
   return {
     donors,
     hospitals,
@@ -1041,6 +812,9 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
     interactions,
     reports,
     botState,
+    sessions,
+    escalations,
+    outbox,
     runInTransaction<T>(fn: () => T): T {
       return db.transaction(fn)();
     },
