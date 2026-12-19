@@ -40,6 +40,7 @@ import type {
 } from '../domain/types.js';
 import type {
   AlertRepository,
+  BotStateRepository,
   ChapterRepository,
   CoordinatorRepository,
   DonorRepository,
@@ -138,6 +139,17 @@ CREATE TABLE IF NOT EXISTS blood_requests (
 
 CREATE INDEX IF NOT EXISTS idx_blood_requests_status
   ON blood_requests(status);
+CREATE INDEX IF NOT EXISTS idx_blood_requests_hosp_status
+  ON blood_requests(hospital_id, status);
+CREATE INDEX IF NOT EXISTS idx_blood_requests_requester
+  ON blood_requests(requester_platform, requester_platform_id);
+CREATE INDEX IF NOT EXISTS idx_blood_requests_created
+  ON blood_requests(created_at);
+
+CREATE INDEX IF NOT EXISTS idx_donors_chapter
+  ON donors(chapter_id);
+CREATE INDEX IF NOT EXISTS idx_donors_status_cooldown
+  ON donors(status, cooldown_end_date);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id TEXT PRIMARY KEY,
@@ -153,6 +165,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS idx_alerts_request ON alerts(request_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_donor ON alerts(donor_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_state ON alerts(state);
+CREATE INDEX IF NOT EXISTS idx_alerts_donor_sent ON alerts(donor_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_request_state ON alerts(request_id, state);
 
 CREATE TABLE IF NOT EXISTS interactions (
   id TEXT PRIMARY KEY,
@@ -163,6 +177,7 @@ CREATE TABLE IF NOT EXISTS interactions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_interactions_donor ON interactions(donor_id);
+CREATE INDEX IF NOT EXISTS idx_interactions_request ON interactions(request_id);
 CREATE INDEX IF NOT EXISTS idx_interactions_created ON interactions(created_at);
 
 CREATE TABLE IF NOT EXISTS legitimacy_reports (
@@ -175,6 +190,13 @@ CREATE TABLE IF NOT EXISTS legitimacy_reports (
 
 CREATE INDEX IF NOT EXISTS idx_reports_hospital
   ON legitimacy_reports(hospital_id);
+CREATE INDEX IF NOT EXISTS idx_reports_hospital_created
+  ON legitimacy_reports(hospital_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bot_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
 
 function toLocation(
@@ -445,7 +467,25 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
   db.exec(SCHEMA_SQL);
+
+  // Deduplicate any legacy legitimacy_reports rows before enforcing the unique index.
+  db.exec(`
+    DELETE FROM legitimacy_reports
+    WHERE request_id IS NOT NULL
+      AND donor_id != 'deleted'
+      AND rowid NOT IN (
+        SELECT MIN(rowid)
+        FROM legitimacy_reports
+        WHERE request_id IS NOT NULL
+          AND donor_id != 'deleted'
+        GROUP BY hospital_id, donor_id, request_id
+      );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_unique
+      ON legitimacy_reports(hospital_id, donor_id, request_id)
+      WHERE request_id IS NOT NULL AND donor_id != 'deleted';
+  `);
 
   // Additive migration for existing databases created before requester_contact.
   const reqCols = db
@@ -562,12 +602,22 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
       const tx = db.transaction((id: string) => {
         db.prepare('DELETE FROM interactions WHERE donor_id = ?').run(id);
         db.prepare('DELETE FROM alerts WHERE donor_id = ?').run(id);
-        db.prepare('DELETE FROM legitimacy_reports WHERE donor_id = ?').run(id);
+        db.prepare(
+          "UPDATE legitimacy_reports SET donor_id = 'deleted' WHERE donor_id = ?",
+        ).run(id);
         db.prepare('DELETE FROM platform_accounts WHERE donor_id = ?').run(id);
         const result = db.prepare('DELETE FROM donors WHERE id = ?').run(id);
         return result.changes > 0;
       });
       return tx(donorId);
+    },
+    expireCooldown(donorId) {
+      const result = db
+        .prepare(
+          "UPDATE donors SET status = 'available', cooldown_end_date = NULL WHERE id = ? AND status = 'cooldown'",
+        )
+        .run(donorId);
+      return result.changes > 0;
     },
   };
 
@@ -707,9 +757,23 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
           approved_by, tier_stage, last_dispatched_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          hospital_id = excluded.hospital_id,
+          blood_type = excluded.blood_type,
+          units_needed = excluded.units_needed,
+          urgency = excluded.urgency,
+          hospital_lat = excluded.hospital_lat,
+          hospital_lng = excluded.hospital_lng,
+          hospital_location_name = excluded.hospital_location_name,
+          match_preference = excluded.match_preference,
           status = excluded.status,
           current_radius_km = excluded.current_radius_km,
+          requester_platform = excluded.requester_platform,
+          requester_platform_id = excluded.requester_platform_id,
           requester_contact = excluded.requester_contact,
+          requester_lat = excluded.requester_lat,
+          requester_lng = excluded.requester_lng,
+          requester_location_name = excluded.requester_location_name,
+          patient_ref = excluded.patient_ref,
           slip_photo_file_id = excluded.slip_photo_file_id,
           flagged_reason = excluded.flagged_reason,
           approved_by = excluded.approved_by,
@@ -782,6 +846,23 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
         .all(since.toISOString()) as RequestRow[];
       return rows.map(mapRequest);
     },
+    updateLastDispatchedAt(requestId, at) {
+      db.prepare(
+        'UPDATE blood_requests SET last_dispatched_at = ? WHERE id = ?',
+      ).run(at.toISOString(), requestId);
+    },
+    purgeSensitiveFields(requestId) {
+      db.prepare(
+        `UPDATE blood_requests
+         SET requester_contact = NULL,
+             requester_lat = NULL,
+             requester_lng = NULL,
+             requester_location_name = NULL,
+             patient_ref = NULL,
+             slip_photo_file_id = NULL
+         WHERE id = ?`,
+      ).run(requestId);
+    },
   };
 
   const alerts: AlertRepository = {
@@ -791,7 +872,11 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
           id, request_id, donor_id, tier, state, sent_at, eta_minutes
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          request_id = excluded.request_id,
+          donor_id = excluded.donor_id,
+          tier = excluded.tier,
           state = excluded.state,
+          sent_at = excluded.sent_at,
           eta_minutes = excluded.eta_minutes`,
       ).run(
         alert.id,
@@ -886,7 +971,10 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
       db.prepare(
         `INSERT INTO legitimacy_reports (
           id, hospital_id, donor_id, request_id, created_at
-        ) VALUES (?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(hospital_id, donor_id, request_id)
+          WHERE request_id IS NOT NULL AND donor_id != 'deleted'
+          DO NOTHING`,
       ).run(
         report.id,
         report.hospitalId,
@@ -894,6 +982,25 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
         report.requestId ?? null,
         report.createdAt.toISOString(),
       );
+    },
+    hasReport(hospitalId, donorId, requestId) {
+      const row =
+        requestId !== undefined
+          ? db
+              .prepare(
+                `SELECT 1 FROM legitimacy_reports
+                 WHERE hospital_id = ? AND donor_id = ? AND request_id = ?
+                 LIMIT 1`,
+              )
+              .get(hospitalId, donorId, requestId)
+          : db
+              .prepare(
+                `SELECT 1 FROM legitimacy_reports
+                 WHERE hospital_id = ? AND donor_id = ?
+                 LIMIT 1`,
+              )
+              .get(hospitalId, donorId);
+      return row !== undefined;
     },
     listByHospital(hospitalId) {
       const rows = db
@@ -909,6 +1016,21 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
     },
   };
 
+  const botState: BotStateRepository = {
+    get(key) {
+      const row = db
+        .prepare('SELECT value FROM bot_state WHERE key = ?')
+        .get(key) as { value: string } | undefined;
+      return row?.value;
+    },
+    set(key, value) {
+      db.prepare(
+        `INSERT INTO bot_state (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(key, value);
+    },
+  };
+
   return {
     donors,
     hospitals,
@@ -918,6 +1040,10 @@ export function openSqliteStorage(dbPath: string): StorageRepositories {
     alerts,
     interactions,
     reports,
+    botState,
+    runInTransaction<T>(fn: () => T): T {
+      return db.transaction(fn)();
+    },
     close() {
       db.close();
     },

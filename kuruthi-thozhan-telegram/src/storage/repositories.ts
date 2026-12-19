@@ -37,6 +37,8 @@ export interface DonorRepository {
   listPlatformAccounts(donorId: DonorId): PlatformAccount[];
   listAllPlatformAccounts(): PlatformAccount[];
   deleteDonor(donorId: DonorId): boolean;
+  /** Targeted status update to avoid full-row lost-update races after async awaits. */
+  expireCooldown(donorId: DonorId): boolean;
 }
 
 export interface HospitalRepository {
@@ -64,6 +66,10 @@ export interface RequestRepository {
   listByStatuses(statuses: readonly RequestStatus[]): BloodRequest[];
   listByRequester(platform: Platform, platformId: string): BloodRequest[];
   listSince(since: Date): BloodRequest[];
+  /** Targeted update of last_dispatched_at without clobbering concurrent status changes. */
+  updateLastDispatchedAt(requestId: RequestId, at: Date): void;
+  /** Null out sensitive requester/patient fields after terminal closure if desired. */
+  purgeSensitiveFields(requestId: RequestId): void;
 }
 
 export interface AlertRepository {
@@ -89,8 +95,18 @@ export interface InteractionRepository {
 
 export interface LegitimacyReportRepository {
   save(report: LegitimacyReport): void;
+  hasReport(
+    hospitalId: HospitalId,
+    donorId: DonorId,
+    requestId?: RequestId,
+  ): boolean;
   listByHospital(hospitalId: HospitalId): LegitimacyReport[];
   listAll(): LegitimacyReport[];
+}
+
+export interface BotStateRepository {
+  get(key: string): string | undefined;
+  set(key: string, value: string): void;
 }
 
 export interface StorageRepositories {
@@ -102,5 +118,7 @@ export interface StorageRepositories {
   readonly alerts: AlertRepository;
   readonly interactions: InteractionRepository;
   readonly reports: LegitimacyReportRepository;
+  readonly botState: BotStateRepository;
+  runInTransaction<T>(fn: () => T): T;
   close(): void;
 }

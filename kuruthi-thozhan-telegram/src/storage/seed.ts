@@ -103,8 +103,20 @@ export function loadSeedFile(
     return false;
   }
   const raw = readFileSync(seedPath, 'utf8');
-  const parsed = JSON.parse(raw) as SeedConfig;
-  applySeedConfig(storage, parsed);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in seed file "${seedPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Invalid seed file "${seedPath}": expected a top-level JSON object.`,
+    );
+  }
+  applySeedConfig(storage, parsed as SeedConfig);
   return true;
 }
 
@@ -122,12 +134,14 @@ export function loadCoordinatorsFromEnv(
     .filter((s) => s.length > 0);
 
   const unique = [...new Set(combined)];
+  let loaded = 0;
   for (const id of unique) {
     if (!/^-?\d+$/.test(id)) {
       console.warn(
-        `[KuruthiThozhan] WARNING: Coordinator ID "${id}" is not numeric. ` +
+        `[KuruthiThozhan] WARNING: Skipping non-numeric coordinator ID "${id}". ` +
           'Telegram Bot API requires numeric chat IDs (send /myid to the bot to get yours).',
       );
+      continue;
     }
     if (storage.coordinators.find('TELEGRAM', id) === undefined) {
       storage.coordinators.save({
@@ -137,6 +151,7 @@ export function loadCoordinatorsFromEnv(
         active: true,
       });
     }
+    loaded += 1;
   }
-  return unique.length;
+  return loaded;
 }
