@@ -1,0 +1,44 @@
+{
+  "hospitals": [
+    {
+      "id": "hosp-college",
+      "name": "Campus Medical Centre",
+      "registrationNumber": "TN-10001",
+      "address": "Saveetha Campus",
+      "phone": "+91-44-0000-0001",
+      "email": "bloodbank@campus.example",
+      "lat": 13.0265,
+      "lng": 80.0159
+    },
+    {
+      "id": "hosp-gh",
+      "name": "Govt General Hospital",
+      "registrationNumber": "TN-10002",
+      "address": "Central Road",
+      "phone": "+91-44-0000-0002",
+      "email": "bloodbank@gh.example",
+      "lat": 13.0818,
+      "lng": 80.2775
+    },
+    {
+      "id": "hosp-apollo",
+      "name": "Apollo Hospital",
+      "registrationNumber": "TN-10003",
+      "address": "Greams Road",
+      "phone": "+91-44-0000-0003",
+      "email": "bloodbank@apollo.example",
+      "lat": 13.0631,
+      "lng": 80.2518
+    }
+  ],
+  "chapters": [
+    {
+      "id": "nss_campus",
+      "name": "Campus NSS Unit",
+      "lat": 13.0265,
+      "lng": 80.0159,
+      "locationName": "Saveetha Campus"
+    }
+  ],
+  "coordinators": []
+}
