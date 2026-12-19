@@ -31,9 +31,18 @@ import type {
   OutboundAction,
   OutboundMessage,
 } from '../adapters/port.js';
-import type { BloodRequest, DonorProfile } from '../domain/entities.js';
+import type {
+  Alert,
+  BloodRequest,
+  DonorId,
+  DonorProfile,
+  Location,
+} from '../domain/entities.js';
+import type { TieredMatches } from '../domain/matching.js';
 import { renderBloodType } from '../domain/bloodType.js';
+import { distanceKm, nextRadius } from '../domain/vicinity.js';
 import type { MatchTier } from '../domain/types.js';
+import { donorUnderAlertCap } from './rateLimit.js';
 
 /**
  * Caller-supplied context for {@link buildAlert} that cannot be derived from the
@@ -71,7 +80,7 @@ const URGENCY_LABELS: Record<BloodRequest['urgency'], string> = {
  * the originating alert: `"<verb>:<requestId>:<donorId>"`.
  */
 function actionPayload(
-  verb: 'accept' | 'decline' | 'report',
+  verb: 'accept' | 'decline' | 'report' | 'cooldown',
   request: BloodRequest,
   donor: DonorProfile,
 ): string {
@@ -142,6 +151,11 @@ export function buildAlert(
       label: 'Report not legitimate',
       payload: actionPayload('report', request, donor),
     },
+    {
+      kind: 'generic',
+      label: 'Set cooldown (max 3 months)',
+      payload: actionPayload('cooldown', request, donor),
+    },
   ];
 
   const title = `🩸 ${urgencyLabel} blood request: ${requestedType} needed`;
@@ -168,4 +182,162 @@ function formatDistance(distanceKm: number): string {
   const rounded = Math.round(distanceKm * 10) / 10;
   const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
   return `${text} km`;
+}
+
+/** Delay before releasing compatible-tier matches if exact matches fall short. */
+export const COMPATIBLE_TIER_WAIT_MINUTES = 15;
+
+export interface BroadcastCandidate {
+  readonly donor: DonorProfile;
+  readonly distanceKm: number;
+  readonly tier: MatchTier;
+}
+
+/**
+ * Select donors eligible to receive an alert in the current dispatch wave.
+ * Enforces:
+ *  - Exact tier sent first; compatible tier withheld until `tierStage === 'COMPATIBLE'`.
+ *  - At most one alert per `(requestId, donorId)`.
+ *  - Rolling 24h per-donor alert cap (≤ 3 alerts/24h via `donorUnderAlertCap`).
+ */
+export interface BroadcastBatchResult {
+  readonly batch: BroadcastCandidate[];
+  readonly skippedByCap: number;
+}
+
+/**
+ * Same selection rules as {@link selectBroadcastBatch}, also reporting how many
+ * matched donors were skipped due to the rolling 24h per-donor alert cap.
+ */
+export function selectBroadcastBatchWithStats(
+  request: BloodRequest,
+  tieredMatches: TieredMatches,
+  existingAlerts: readonly Alert[],
+  allAlerts: readonly Alert[],
+  hospitalLocation: Location,
+  now: Date,
+  tierStage: MatchTier = request.tierStage ?? 'EXACT',
+): BroadcastBatchResult {
+  const alreadyAlerted = new Set<DonorId>(
+    existingAlerts
+      .filter((a) => a.requestId === request.id)
+      .map((a) => a.donorId),
+  );
+
+  const candidates: BroadcastCandidate[] = [
+    ...tieredMatches.exact.map((m) => ({
+      donor: m.candidate.donor,
+      distanceKm: distanceKm(m.candidate.location, hospitalLocation),
+      tier: 'EXACT' as const,
+    })),
+    ...(tierStage === 'COMPATIBLE' &&
+    request.matchPreference === 'EXACT_AND_COMPATIBLE'
+      ? tieredMatches.compatible.map((m) => ({
+          donor: m.candidate.donor,
+          distanceKm: distanceKm(m.candidate.location, hospitalLocation),
+          tier: 'COMPATIBLE' as const,
+        }))
+      : []),
+  ];
+
+  const seen = new Set<DonorId>();
+  const batch: BroadcastCandidate[] = [];
+  let skippedByCap = 0;
+
+  for (const c of candidates) {
+    if (alreadyAlerted.has(c.donor.id) || seen.has(c.donor.id)) {
+      continue;
+    }
+    seen.add(c.donor.id);
+    if (!donorUnderAlertCap(c.donor, allAlerts, now)) {
+      skippedByCap += 1;
+      continue;
+    }
+    batch.push(c);
+  }
+
+  return { batch, skippedByCap };
+}
+
+export function selectBroadcastBatch(
+  request: BloodRequest,
+  tieredMatches: TieredMatches,
+  existingAlerts: readonly Alert[],
+  allAlerts: readonly Alert[],
+  hospitalLocation: Location,
+  now: Date,
+  tierStage: MatchTier = request.tierStage ?? 'EXACT',
+): BroadcastCandidate[] {
+  return selectBroadcastBatchWithStats(
+    request,
+    tieredMatches,
+    existingAlerts,
+    allAlerts,
+    hospitalLocation,
+    now,
+    tierStage,
+  ).batch;
+}
+
+export type DispatchExpansion =
+  | { readonly action: 'none' }
+  | {
+      readonly action: 'enable_compatible';
+      readonly nextRadiusKm: number;
+      readonly nextTierStage: 'COMPATIBLE';
+    }
+  | {
+      readonly action: 'expand_radius';
+      readonly nextRadiusKm: number;
+      readonly nextTierStage: MatchTier;
+    };
+
+/**
+ * Decide whether an unfulfilled request should expand its radius (+5 km up to
+ * 50 km) or unlock the compatible blood-type tier after 15 minutes.
+ */
+export function evaluateDispatchExpansion(
+  request: BloodRequest,
+  acceptedCount: number,
+  now: Date,
+  waitMinutes: number = COMPATIBLE_TIER_WAIT_MINUTES,
+): DispatchExpansion {
+  if (
+    request.status !== 'OPEN' &&
+    request.status !== 'PARTIALLY_FULFILLED'
+  ) {
+    return { action: 'none' };
+  }
+  if (acceptedCount >= request.unitsNeeded) {
+    return { action: 'none' };
+  }
+
+  const lastTime = request.lastDispatchedAt ?? request.createdAt;
+  const elapsedMs = now.getTime() - lastTime.getTime();
+  if (elapsedMs < waitMinutes * 60 * 1000) {
+    return { action: 'none' };
+  }
+
+  const currentTier: MatchTier = request.tierStage ?? 'EXACT';
+  if (
+    currentTier === 'EXACT' &&
+    request.matchPreference === 'EXACT_AND_COMPATIBLE'
+  ) {
+    return {
+      action: 'enable_compatible',
+      nextRadiusKm: request.currentRadiusKm,
+      nextTierStage: 'COMPATIBLE',
+    };
+  }
+
+  const expanded = nextRadius(request.currentRadiusKm);
+  if (expanded !== null) {
+    return {
+      action: 'expand_radius',
+      nextRadiusKm: expanded,
+      nextTierStage: currentTier,
+    };
+  }
+
+  return { action: 'none' };
 }

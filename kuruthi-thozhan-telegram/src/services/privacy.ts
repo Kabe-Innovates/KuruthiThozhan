@@ -25,6 +25,7 @@ import type { PlatformId } from '../adapters/port.js';
 import type {
   DonorProfile,
   EncryptedLocation,
+  InteractionRecord,
   Location,
   PlatformAccount,
 } from '../domain/entities.js';
@@ -273,4 +274,40 @@ export function revealOnAccept(
 
   const chosen = preferred ?? lastInteracted ?? own[0]!;
   return chosen.platformId;
+}
+
+/** Retention period for donor interaction history (Req 6.5). */
+export const INTERACTION_RETENTION_DAYS = 90;
+
+/**
+ * Computes the cutoff timestamp before which interaction history must be purged.
+ */
+export function retentionCutoff(
+  now: Date,
+  retentionDays: number = INTERACTION_RETENTION_DAYS,
+): Date {
+  return new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
+}
+
+/**
+ * Purges interaction history records aged >= `retentionDays` (default 90 days).
+ */
+export function purgeInteractionHistory(
+  records: readonly InteractionRecord[],
+  now: Date,
+  retentionDays: number = INTERACTION_RETENTION_DAYS,
+): { readonly kept: InteractionRecord[]; readonly purgedCount: number } {
+  const cutoffMs = retentionCutoff(now, retentionDays).getTime();
+  const kept: InteractionRecord[] = [];
+  let purgedCount = 0;
+
+  for (const record of records) {
+    if (record.createdAt.getTime() <= cutoffMs) {
+      purgedCount += 1;
+    } else {
+      kept.push(record);
+    }
+  }
+
+  return { kept, purgedCount };
 }

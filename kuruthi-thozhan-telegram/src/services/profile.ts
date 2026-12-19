@@ -328,3 +328,40 @@ export function expireCooldowns(
 function isAvailabilityStatus(value: string): value is AvailabilityStatus {
   return (AVAILABILITY_STATUSES as readonly string[]).includes(value);
 }
+
+/** Maximum days allowed for a personal donor cooldown (3 months). */
+export const MAX_PERSONAL_COOLDOWN_DAYS = 90;
+
+/**
+ * Put a donor on a personal cooldown for `days` days from `now`.
+ * Uses the same `status: 'cooldown'` and `cooldownEndDate` fields as the
+ * 56-day post-donation cooldown; stores no reason for unavailability.
+ */
+export function setPersonalCooldown(
+  donor: DonorProfile,
+  days: number,
+  now: Date,
+): Result<DonorProfile, AvailabilityError> {
+  if (
+    !Number.isInteger(days) ||
+    days < 1 ||
+    days > MAX_PERSONAL_COOLDOWN_DAYS
+  ) {
+    return {
+      ok: false,
+      error: {
+        reason: 'invalid-last-donation-date',
+        message: `Cooldown days must be a whole number between 1 and ${MAX_PERSONAL_COOLDOWN_DAYS}.`,
+      },
+    };
+  }
+  const cooldownEndDate = new Date(now.getTime() + days * MS_PER_DAY);
+  return {
+    ok: true,
+    value: {
+      ...donor,
+      status: 'cooldown',
+      cooldownEndDate,
+    },
+  };
+}

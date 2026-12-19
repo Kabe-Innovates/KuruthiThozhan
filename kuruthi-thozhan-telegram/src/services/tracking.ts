@@ -344,3 +344,57 @@ export function onExpire(
 ): TrackingUpdate {
   return applyCounts(request, alerts);
 }
+
+/** History window for completed requests (Req 8.4). */
+export const HISTORY_WINDOW_DAYS = 7;
+
+/**
+ * Return active requests plus those completed/closed within the last 7 days.
+ */
+export function history(
+  requests: readonly BloodRequest[],
+  now: Date,
+  windowDays: number = HISTORY_WINDOW_DAYS,
+): BloodRequest[] {
+  const cutoffMs = now.getTime() - windowDays * 24 * 60 * 60 * 1000;
+  return requests.filter((req) => {
+    if (
+      req.status === 'PENDING_APPROVAL' ||
+      req.status === 'OPEN' ||
+      req.status === 'PARTIALLY_FULFILLED'
+    ) {
+      return true;
+    }
+    return req.createdAt.getTime() >= cutoffMs;
+  });
+}
+
+export type EscalationLevel = 'none' | 'interim_1h' | 'escalate_2h';
+
+/**
+ * Determine whether an unfulfilled request is due for a 1-hour interim progress
+ * update or a 2-hour escalation notice (Req 8.6, 8.7).
+ */
+export function evaluateEscalation(
+  request: BloodRequest,
+  now: Date,
+  notified: ReadonlySet<EscalationLevel> = new Set(),
+): EscalationLevel {
+  if (
+    request.status !== 'OPEN' &&
+    request.status !== 'PARTIALLY_FULFILLED'
+  ) {
+    return 'none';
+  }
+  const ageMs = now.getTime() - request.createdAt.getTime();
+  const oneHourMs = 60 * 60 * 1000;
+  const twoHoursMs = 2 * oneHourMs;
+
+  if (ageMs >= twoHoursMs && !notified.has('escalate_2h')) {
+    return 'escalate_2h';
+  }
+  if (ageMs >= oneHourMs && !notified.has('interim_1h')) {
+    return 'interim_1h';
+  }
+  return 'none';
+}
