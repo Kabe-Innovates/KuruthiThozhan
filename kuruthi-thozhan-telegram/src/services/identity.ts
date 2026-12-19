@@ -101,6 +101,12 @@ export function normalizePhone(raw: string): string {
   if (digits.length === 0) {
     throw new Error('phone number must contain at least one digit');
   }
+  if (/^[6-9]\d{9}$/.test(digits)) {
+    return `91${digits}`;
+  }
+  if (/^0[6-9]\d{9}$/.test(digits)) {
+    return `91${digits.slice(1)}`;
+  }
   return digits;
 }
 

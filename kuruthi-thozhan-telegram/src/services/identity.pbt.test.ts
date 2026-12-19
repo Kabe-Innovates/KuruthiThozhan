@@ -123,8 +123,8 @@ describe('Feature: kuruthi-thozhan, Property 35: Identity unification and prefer
   it('(a) two formattings of the same phone number resolve to the same DonorProfile', () => {
     fc.assert(
       fc.property(canonicalAndReformatting, ({ canonical, reformatted }) => {
-        // Premise: the reformatting normalizes back to the canonical form.
-        expect(normalizePhone(reformatted)).toBe(canonical);
+        // Premise: the reformatting normalizes to the same canonical form.
+        expect(normalizePhone(reformatted)).toBe(normalizePhone(canonical));
 
         // Both formattings hash identically under the fixed salt.
         const hashCanonical = hashPhone(canonical, SALT);

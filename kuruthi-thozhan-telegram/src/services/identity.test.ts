@@ -40,9 +40,10 @@ function donor(overrides: Partial<DonorProfile> & { phoneHash: string }): DonorP
 }
 
 describe('normalizePhone', () => {
-  it('strips spaces, dashes, parentheses, dots, and a leading +', () => {
+  it('strips formatting and normalizes 10-digit/leading-0 Indian numbers to 91+10 digits', () => {
     expect(normalizePhone('+91 98765-43210')).toBe('919876543210');
-    expect(normalizePhone('(987) 654.3210')).toBe('9876543210');
+    expect(normalizePhone('(987) 654.3210')).toBe('919876543210');
+    expect(normalizePhone('09876543210')).toBe('919876543210');
   });
 
   it('maps different formattings of the same number to one canonical form', () => {

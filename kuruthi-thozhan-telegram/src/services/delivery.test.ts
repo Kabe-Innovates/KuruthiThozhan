@@ -214,8 +214,8 @@ describe('deliverWithRetry', () => {
     expect(result.platformsAttempted[0]).toBe('WHATSAPP');
   });
 
-  it('treats a platform with no registered adapter as unreachable and fails over', async () => {
-    // Preferred TELEGRAM has no adapter; should fail over to WHATSAPP.
+  it('skips a platform with no registered adapter and delivers via the next available platform', async () => {
+    // Preferred TELEGRAM has no adapter; skip it without counting as a failed attempt.
     const wa = fakeAdapter('WHATSAPP', 0);
     const clock = virtualClock();
     const result = await deliverWithRetry(
@@ -227,8 +227,8 @@ describe('deliverWithRetry', () => {
 
     expect(result.ok).toBe(true);
     expect(result.platform).toBe('WHATSAPP');
-    expect(result.failedOver).toBe(true);
-    expect(result.platformsAttempted).toEqual(['TELEGRAM', 'WHATSAPP']);
+    expect(result.failedOver).toBe(false);
+    expect(result.platformsAttempted).toEqual(['WHATSAPP']);
   });
 
   it('throws when the donor has no linked platform accounts', async () => {

@@ -95,8 +95,19 @@ export function findDuplicatePatientRequests(
   });
 }
 
+const MAX_REASON_IDS = 3;
+
+function formatMatchedIds(requests: readonly BloodRequest[]): string {
+  const shown = requests
+    .slice(0, MAX_REASON_IDS)
+    .map((r) => r.id)
+    .join(', ');
+  const extra = requests.length - MAX_REASON_IDS;
+  return extra > 0 ? `${shown} (+${extra} more)` : shown;
+}
+
 /**
- * Find recent requests from the same non-hospital requester location cluster.
+ * Find active requests from the same non-hospital requester location cluster.
  * Exempts requests originating from a known hospital location (which legitimately
  * generates many requests and relies on patient-level dedup instead).
  */
@@ -113,7 +124,7 @@ export function findNonHospitalSpamMatches(
   }
 
   return existingRequests.filter((req) => {
-    if (req.status === 'REJECTED') return false;
+    if (!ACTIVE_DEDUP_STATUSES.has(req.status)) return false;
     if (!withinWindow(req.createdAt, now, windowHours)) return false;
     if (req.requesterLocation === undefined) return false;
     if (isNearKnownHospital(req.requesterLocation, hospitals, clusterKm)) {
@@ -160,12 +171,12 @@ export function evaluateRequestRisk(
   const reasons: string[] = [];
   if (duplicateRequests.length > 0) {
     reasons.push(
-      `Possible duplicate patient request (matches ${duplicateRequests.map((r) => r.id).join(', ')})`,
+      `Possible duplicate patient request (matches ${formatMatchedIds(duplicateRequests)})`,
     );
   }
   if (spamClusterRequests.length > 0) {
     reasons.push(
-      `Multiple requests from same non-hospital location (matches ${spamClusterRequests.map((r) => r.id).join(', ')})`,
+      `Multiple requests from same non-hospital location (matches ${formatMatchedIds(spamClusterRequests)})`,
     );
   }
 

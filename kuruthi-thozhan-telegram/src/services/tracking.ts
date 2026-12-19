@@ -36,6 +36,7 @@
  *   tracked invariant (Property 38).
  */
 
+import { renderBloodType } from '../domain/bloodType.js';
 import type { Alert } from '../domain/entities.js';
 import type { BloodRequest } from '../domain/entities.js';
 import type { RequestStatus } from '../domain/types.js';
@@ -240,7 +241,7 @@ function fulfillmentNotification(
   return {
     title: 'Request fulfilled',
     body:
-      `Your ${request.bloodType} blood request has been fulfilled: ` +
+      `Your ${renderBloodType(request.bloodType)} blood request has been fulfilled: ` +
       `${counts.accepted} of ${units} required unit${units === 1 ? '' : 's'} ` +
       `accepted. No further alerts will be sent for this request.`,
   };

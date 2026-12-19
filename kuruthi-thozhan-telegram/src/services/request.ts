@@ -28,6 +28,36 @@ import { canCreateRequest } from './rateLimit.js';
 
 export const MIN_UNITS = 1;
 export const MAX_UNITS = 20;
+export const MAX_PENDING_PER_REQUESTER = 3;
+
+const ACTIVE_REQUESTER_STATUSES: ReadonlySet<RequestStatus> =
+  new Set<RequestStatus>(['PENDING_APPROVAL', 'OPEN', 'PARTIALLY_FULFILLED']);
+
+/**
+ * Enforce a per-requester cap of active (PENDING_APPROVAL / OPEN /
+ * PARTIALLY_FULFILLED) blood requests to curb flooding.
+ */
+export function canRequesterSubmit(
+  platform: Platform,
+  platformId: string,
+  existingRequests: readonly BloodRequest[],
+  _now?: Date,
+): boolean {
+  let activeCount = 0;
+  for (const req of existingRequests) {
+    if (
+      req.requesterPlatform === platform &&
+      req.requesterPlatformId === platformId &&
+      ACTIVE_REQUESTER_STATUSES.has(req.status)
+    ) {
+      activeCount += 1;
+      if (activeCount >= MAX_PENDING_PER_REQUESTER) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 export interface BloodRequestDraft {
   readonly hospital: Hospital;
@@ -98,11 +128,16 @@ export function createBloodRequest(
   }
   if (
     !Number.isFinite(draft.requesterLocation.lat) ||
-    !Number.isFinite(draft.requesterLocation.lng)
+    !Number.isFinite(draft.requesterLocation.lng) ||
+    draft.requesterLocation.lat < -90 ||
+    draft.requesterLocation.lat > 90 ||
+    draft.requesterLocation.lng < -180 ||
+    draft.requesterLocation.lng > 180
   ) {
     errors.push({
       field: 'requesterLocation',
-      message: 'A valid GPS pin from the requester is required.',
+      message:
+        'A valid GPS pin from the requester is required (lat -90..90, lng -180..180).',
     });
   }
   if (draft.hospital.suspended) {
@@ -114,6 +149,20 @@ export function createBloodRequest(
     errors.push({
       field: 'rateLimit',
       message: 'Hospital has reached the maximum of 10 open requests.',
+    });
+  }
+  if (
+    !draft.trusted &&
+    !canRequesterSubmit(
+      draft.requesterPlatform,
+      draft.requesterPlatformId,
+      context.existingRequests,
+      context.now,
+    )
+  ) {
+    errors.push({
+      field: 'requesterRateLimit',
+      message: `You already have ${MAX_PENDING_PER_REQUESTER} active requests. Please close one before submitting another.`,
     });
   }
 

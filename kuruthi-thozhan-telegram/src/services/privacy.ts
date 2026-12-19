@@ -151,12 +151,16 @@ export function encryptLocation(
   location: Location,
   keyRef: string,
   keys: KeyProvider,
+  aad?: string,
 ): EncryptedLocation {
   const key = keys.getKey(keyRef);
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv(ALGORITHM, key, iv, {
     authTagLength: AUTH_TAG_BYTES,
   });
+  if (aad !== undefined) {
+    cipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
 
   const plaintext = Buffer.from(serializeLocation(location), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -182,10 +186,12 @@ export function encryptLocation(
  *
  * @param encrypted The encrypted-at-rest location record.
  * @param keys Provider that resolves the record's `keyRef` to key material.
+ * @param aad Optional additional authenticated data that must match encryption.
  */
 export function decryptLocation(
   encrypted: EncryptedLocation,
   keys: KeyProvider,
+  aad?: string,
 ): Location {
   const key = keys.getKey(encrypted.keyRef);
   const segments = encrypted.ciphertext.split(SEGMENT_SEPARATOR);
@@ -198,10 +204,22 @@ export function decryptLocation(
   const authTag = Buffer.from(tagB64, 'base64');
   const data = Buffer.from(dataB64, 'base64');
 
+  if (iv.length !== IV_BYTES) {
+    throw new Error(`malformed ciphertext: expected ${IV_BYTES}-byte IV, got ${iv.length}`);
+  }
+  if (authTag.length !== AUTH_TAG_BYTES) {
+    throw new Error(
+      `malformed ciphertext: expected ${AUTH_TAG_BYTES}-byte auth tag, got ${authTag.length}`,
+    );
+  }
+
   const decipher = createDecipheriv(ALGORITHM, key, iv, {
     authTagLength: AUTH_TAG_BYTES,
   });
   decipher.setAuthTag(authTag);
+  if (aad !== undefined) {
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
 
   const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
   return deserializeLocation(decrypted.toString('utf8'));

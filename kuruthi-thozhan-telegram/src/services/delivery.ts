@@ -161,6 +161,9 @@ async function attemptOnPlatform(
     if (result.ok) {
       return last;
     }
+    if (result.permanent === true) {
+      break;
+    }
     if (attempts >= MAX_ATTEMPTS) {
       break;
     }
@@ -169,7 +172,13 @@ async function attemptOnPlatform(
       break;
     }
     const remaining = RETRY_WINDOW_MS - elapsed;
-    await deps.delay(Math.min(RETRY_WINDOW_MS / MAX_ATTEMPTS, remaining));
+    const waitMs =
+      typeof result.retryAfterSec === 'number' &&
+      Number.isFinite(result.retryAfterSec) &&
+      result.retryAfterSec > 0
+        ? Math.min(result.retryAfterSec * 1000, remaining)
+        : Math.min(RETRY_WINDOW_MS / MAX_ATTEMPTS, remaining);
+    await deps.delay(waitMs);
   }
 
   return last;
@@ -224,6 +233,16 @@ export async function deliverWithRetry(
   for (const platform of order) {
     const recipient = recipientByPlatform.get(platform);
     if (recipient === undefined) {
+      continue;
+    }
+    if (!resolvedDeps.adapters.has(platform)) {
+      last = {
+        ok: false,
+        platform,
+        recipient,
+        error: `no adapter registered for platform ${platform}`,
+        attempts: 0,
+      };
       continue;
     }
     attempted.push(platform);
