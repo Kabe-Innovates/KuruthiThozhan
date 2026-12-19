@@ -41,8 +41,10 @@ export type PlatformId = string;
  * - `location` — a shared geographic location (GPS pin or place).
  * - `action`   — a tap on a quick-reply button / inline button, or the keyword
  *                fallback for the same, carrying an opaque action payload.
+ * - `contact`  — a shared phone contact (e.g. Telegram 1-tap Share Contact).
+ * - `photo`    — an uploaded photo (e.g. optional hospital requisition slip).
  */
-export type InboundKind = 'text' | 'location' | 'action';
+export type InboundKind = 'text' | 'location' | 'action' | 'contact' | 'photo';
 
 /**
  * A normalized incoming message produced by {@link PlatformAdapter.parseInbound}.
@@ -76,6 +78,15 @@ export interface InboundMessage {
    * (e.g. a callback/quick-reply identifier such as `accept:<alertId>`).
    */
   readonly actionPayload?: string;
+  /**
+   * Raw phone number returned by a 1-tap contact share (`kind: 'contact'`).
+   * Services MUST hash this immediately and never persist it in plaintext.
+   */
+  readonly contactPhone?: string;
+  /**
+   * Platform-native file identifier for an uploaded photo (`kind: 'photo'`).
+   */
+  readonly photoFileId?: string;
   /** When the platform reports the message was sent/received. */
   readonly timestamp: Date;
 }
@@ -105,6 +116,13 @@ export interface OutboundAction {
    * recipient triggers this action (callback data / quick-reply id).
    */
   readonly payload: string;
+  /**
+   * Optional URL to open directly when the user taps the button (e.g.
+   * `tg://user?id=...` or `https://wa.me/...`). Telegram blocks `tel:` URLs on
+   * inline buttons, so phone numbers are also formatted with `+` in text for
+   * 1-tap dialing.
+   */
+  readonly url?: string;
 }
 
 /**
@@ -165,6 +183,18 @@ export interface OutboundMessage {
    * or registration prompt choices). Empty or omitted for plain notifications.
    */
   readonly actions?: readonly OutboundAction[];
+  /**
+   * Optional hint asking the adapter to display a native 1-tap input request
+   * button (e.g. Telegram `request_contact` / `request_location`, WhatsApp
+   * `location_request_message`). `'contact_or_skip'` adds a "Keep private"
+   * button alongside the contact share button.
+   */
+  readonly inputRequest?: 'contact' | 'location' | 'contact_or_skip';
+  /**
+   * Optional platform-native photo file id to attach (e.g. forwarding a
+   * requisition slip photo to a coordinator for approval).
+   */
+  readonly photoFileId?: string;
 }
 
 /**

@@ -53,13 +53,28 @@ interface TelegramLocation {
   readonly longitude: number;
 }
 
+/** A shared contact attached to a Telegram message. */
+interface TelegramContact {
+  readonly phone_number: string;
+}
+
+/** A photo size entry attached to a Telegram message. */
+interface TelegramPhotoSize {
+  readonly file_id: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
 /** A Telegram message object (subset). */
 interface TelegramMessage {
   readonly chat?: TelegramChat;
   readonly from?: TelegramUser;
   readonly date?: number;
   readonly text?: string;
+  readonly caption?: string;
   readonly location?: TelegramLocation;
+  readonly contact?: TelegramContact;
+  readonly photo?: readonly TelegramPhotoSize[];
 }
 
 /** A Telegram inline-button callback query (subset). */
@@ -79,11 +94,19 @@ interface TelegramUpdate {
 /** A single Telegram inline keyboard button. */
 interface TelegramInlineButton {
   readonly text: string;
-  readonly callback_data: string;
+  readonly callback_data?: string;
+  readonly url?: string;
+}
+
+/** A single Telegram reply keyboard button (for 1-tap contact/location). */
+interface TelegramReplyKeyboardButton {
+  readonly text: string;
+  readonly request_contact?: boolean;
+  readonly request_location?: boolean;
 }
 
 /**
- * The `sendMessage` params produced by {@link TelegramAdapter.render}.
+ * The `sendMessage` / `sendPhoto` params produced by {@link TelegramAdapter.render}.
  *
  * `chat_id` is intentionally absent at render time — it is injected from the
  * recipient during {@link TelegramAdapter.send}, since the same rendered
@@ -91,8 +114,15 @@ interface TelegramInlineButton {
  */
 export interface TelegramSendMessageParams {
   readonly text: string;
+  readonly photo?: string;
   readonly reply_markup?: {
-    readonly inline_keyboard: readonly (readonly TelegramInlineButton[])[];
+    readonly inline_keyboard?: readonly (readonly TelegramInlineButton[])[];
+    readonly keyboard?: readonly (readonly TelegramReplyKeyboardButton[])[];
+    readonly resize_keyboard?: boolean;
+    readonly one_time_keyboard?: boolean;
+    readonly is_persistent?: boolean;
+    readonly input_field_placeholder?: string;
+    readonly remove_keyboard?: boolean;
   };
 }
 
@@ -212,7 +242,9 @@ function buildInlineKeyboard(
 ): readonly (readonly TelegramInlineButton[])[] {
   // One button per row keeps long labels readable on narrow mobile screens.
   return actions.map((action) => [
-    { text: action.label, callback_data: action.payload },
+    action.url !== undefined
+      ? { text: action.label, url: action.url }
+      : { text: action.label, callback_data: action.payload },
   ]);
 }
 
@@ -239,7 +271,11 @@ function makeDefaultSendFn(
       body: JSON.stringify(params),
     });
     if (!response.ok) {
-      return { ok: false, error: `Telegram API responded ${response.status}` };
+      const errBody = await response.text().catch(() => '');
+      return {
+        ok: false,
+        error: `Telegram API ${response.status}${errBody ? `: ${errBody}` : ''}`,
+      };
     }
     const json: unknown = await response.json();
     if (isRecord(json) && json['ok'] === true) {
@@ -308,7 +344,37 @@ export class TelegramAdapter implements PlatformAdapter {
       '';
     const timestamp = toTimestamp(message?.date);
 
-    // 2. Shared location → location.
+    // 2. Shared contact → contact.
+    const contact = message?.contact;
+    if (contact !== undefined && typeof contact.phone_number === 'string') {
+      return {
+        platform: this.platform,
+        senderId,
+        kind: 'contact',
+        contactPhone: contact.phone_number,
+        timestamp,
+      };
+    }
+
+    // 3. Shared photo → photo (pick largest resolution, last entry).
+    const photos = message?.photo;
+    if (Array.isArray(photos) && photos.length > 0) {
+      const largest = photos[photos.length - 1];
+      if (largest !== undefined && typeof largest.file_id === 'string') {
+        const base = {
+          platform: this.platform,
+          senderId,
+          kind: 'photo' as const,
+          photoFileId: largest.file_id,
+          timestamp,
+        };
+        return typeof message?.caption === 'string'
+          ? { ...base, text: message.caption }
+          : base;
+      }
+    }
+
+    // 4. Shared location → location.
     const location = message?.location;
     if (
       location !== undefined &&
@@ -324,7 +390,7 @@ export class TelegramAdapter implements PlatformAdapter {
       };
     }
 
-    // 3. Anything else → text (empty string when no text present).
+    // 5. Anything else → text (empty string when no text present).
     return {
       platform: this.platform,
       senderId,
@@ -345,10 +411,43 @@ export class TelegramAdapter implements PlatformAdapter {
     const text = buildText(msg);
     const actions = msg.actions ?? [];
 
-    const params: TelegramSendMessageParams =
-      actions.length > 0
-        ? { text, reply_markup: { inline_keyboard: buildInlineKeyboard(actions) } }
-        : { text };
+    let replyMarkup: TelegramSendMessageParams['reply_markup'] | undefined;
+    if (actions.length > 0) {
+      replyMarkup = { inline_keyboard: buildInlineKeyboard(actions) };
+    } else if (msg.inputRequest === 'contact') {
+      replyMarkup = {
+        keyboard: [[{ text: '📱 Share phone number', request_contact: true }]],
+        resize_keyboard: true,
+        one_time_keyboard: true,
+        is_persistent: true,
+        input_field_placeholder: 'Tap Share phone number',
+      };
+    } else if (msg.inputRequest === 'contact_or_skip') {
+      replyMarkup = {
+        keyboard: [
+          [{ text: '📱 Share my phone number', request_contact: true }],
+          [{ text: '🔒 Keep private' }],
+        ],
+        resize_keyboard: true,
+        one_time_keyboard: true,
+        is_persistent: true,
+        input_field_placeholder: 'Share phone or tap Keep private',
+      };
+    } else if (msg.inputRequest === 'location') {
+      replyMarkup = {
+        keyboard: [[{ text: '📍 Share GPS location', request_location: true }]],
+        resize_keyboard: true,
+        one_time_keyboard: true,
+        is_persistent: true,
+        input_field_placeholder: 'Tap Share GPS location',
+      };
+    }
+
+    const params: TelegramSendMessageParams = {
+      text,
+      ...(msg.photoFileId !== undefined ? { photo: msg.photoFileId } : {}),
+      ...(replyMarkup !== undefined ? { reply_markup: replyMarkup } : {}),
+    };
 
     return {
       platform: this.platform,
@@ -368,16 +467,24 @@ export class TelegramAdapter implements PlatformAdapter {
     payload: PlatformPayload,
   ): Promise<DeliveryResult> {
     const params = payload.payload as TelegramSendMessageParams;
-    const sendParams: Record<string, unknown> = {
-      chat_id: recipient,
-      text: params.text,
-    };
+    const isPhoto = typeof params.photo === 'string' && params.photo.length > 0;
+    const method = isPhoto ? 'sendPhoto' : 'sendMessage';
+    const sendParams: Record<string, unknown> = isPhoto
+      ? {
+          chat_id: recipient,
+          photo: params.photo,
+          caption: params.text,
+        }
+      : {
+          chat_id: recipient,
+          text: params.text,
+        };
     if (params.reply_markup !== undefined) {
       sendParams['reply_markup'] = params.reply_markup;
     }
 
     try {
-      const result = await this.sendFn('sendMessage', sendParams);
+      const result = await this.sendFn(method, sendParams);
       return result.ok
         ? {
             ok: true,
@@ -393,11 +500,15 @@ export class TelegramAdapter implements PlatformAdapter {
             attempts: 1,
           };
     } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message || err.name
+          : String(err);
       return {
         ok: false,
         platform: this.platform,
         recipient,
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
         attempts: 1,
       };
     }

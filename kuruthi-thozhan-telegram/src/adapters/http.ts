@@ -1,6 +1,7 @@
 /**
- * Minimal HTTPS client forcing IPv4 (family: 4) to ensure reliable connectivity
- * across Indian ISPs and network configurations where IPv6 routes to Telegram drop packets.
+ * Minimal HTTPS client using Node's Happy Eyeballs (`autoSelectFamily: true`)
+ * so connections succeed on both IPv4-only and IPv6-only networks without
+ * hanging when one address family is unreachable.
  */
 
 import https from 'node:https';
@@ -23,14 +24,19 @@ export function httpsFetch(
 ): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
     const url = new URL(urlStr);
+    const reqOptions: https.RequestOptions & {
+      autoSelectFamily?: boolean;
+      autoSelectFamilyAttemptTimeout?: number;
+    } = {
+      method: options.method ?? 'GET',
+      headers: options.headers,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 3000, // High enough for high-RTT mobile IPv6
+      timeout: options.timeoutMs ?? 35000,
+    };
     const req = https.request(
       url,
-      {
-        method: options.method ?? 'GET',
-        headers: options.headers,
-        family: 4, // Explicitly enforce IPv4 to prevent IPv6 timeouts
-        timeout: options.timeoutMs ?? 35000,
-      },
+      reqOptions,
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (chunk: Buffer) => chunks.push(chunk));

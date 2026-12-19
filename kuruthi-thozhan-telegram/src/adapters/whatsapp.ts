@@ -52,10 +52,11 @@ export interface WhatsAppInboundMessage {
   readonly from: string;
   readonly id: string;
   readonly timestamp: string | number;
-  readonly type: 'text' | 'location' | 'interactive' | string;
+  readonly type: 'text' | 'location' | 'interactive' | 'image' | string;
   readonly text?: WhatsAppTextMessage;
   readonly location?: WhatsAppLocationMessage;
   readonly interactive?: WhatsAppInteractiveMessage;
+  readonly image?: { readonly id: string; readonly caption?: string };
 }
 
 /** Inbound webhook payload structure from Meta Cloud API. */
@@ -294,6 +295,18 @@ export class WhatsAppAdapter implements PlatformAdapter {
           lng: msgObj.location.longitude,
           ...(msgObj.location.name !== undefined ? { name: msgObj.location.name } : {}),
         },
+        timestamp,
+      };
+    }
+
+    // Uploaded image (e.g. requisition slip photo)
+    if (msgObj.type === 'image' && msgObj.image !== undefined) {
+      return {
+        platform: this.platform,
+        senderId,
+        kind: 'photo',
+        photoFileId: msgObj.image.id,
+        ...(msgObj.image.caption !== undefined ? { text: msgObj.image.caption } : {}),
         timestamp,
       };
     }
