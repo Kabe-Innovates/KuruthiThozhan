@@ -15,11 +15,31 @@ Complete end-to-end conversational blood dispatch system tested live across mult
 - Automated maintenance tick: 15-minute idle session cleanup, 15-minute alert expiry, compatible-tier and radius expansion, cooldown expiry, 1h/2h escalation, and 90-day interaction purge.
 - Verification: **32 test files (295 tests)** passing including unit, fast-check property-based, and end-to-end orchestrator tests.
 
+## Completed Hardening Phases
+
+### Phase A — Security, Privacy, Crash & Reliability Hardening
+- **Auth & abuse protection:** Derived donor identity strictly from platform account lookup (blocking IDOR payload spoofing), guarded sensitive commands and inline actions against group chats, blocked forwarded contacts (`contactSelfVerified === false`), deduplicated legitimacy reports, enforced per-requester pending caps (`MAX_PENDING_PER_REQUESTER = 3`), and gated `/stats` to coordinators.
+- **Privacy & crypto hygiene:** Fail-closed startup validation for `LOCATION_ENC_KEY` and `PHONE_HASH_SALT`, IV/auth-tag length validation with optional AAD in AES-256-GCM location encryption, Indian phone normalization, bot-token redaction across HTTP/adapter errors, anonymization of `legitimacy_reports` on donor deletion, and 24h sensitive-field purge for terminal requests.
+- **Crash & flow reliability:** Persisted `telegram:last_update_id` in `bot_state`, per-update error isolation with `answerCallbackQuery` in `finally`, non-overlapping maintenance ticks with clean shutdown, double-tap/stale-callback guards (`SENT` / terminal checks), transactional multi-write transitions, immediate Maps directions on accept, working `donate_skip` reopen & re-dispatch, idempotent `donate_confirm`, and safe `/delete` reopening of active commitments.
+- **Network & validation hardening:** Request timeouts, response size limits, permanent vs 429 `Retry-After` handling, Telegram caption truncation with text fallback, geographic bounds checks, strict int/ISO-date parsing, and `engines.node >= 22`.
+
+### Phase B — Hexagonal Ports, Modular SQLite v2 & Durable Outbox
+- **Ports & boundaries:** Canonical messaging and storage ports under `src/ports/`.
+- **Modular SQLite schema v2:** Split schema migrations (`src/storage/sqlite/schema.ts`, `PRAGMA user_version = 2`) and row mappers (`src/storage/sqlite/mappers.ts`) with indexes, `busy_timeout`, `runInTransaction`, and safe additive upgrades from v0/v1.
+- **Durable state & async delivery:** Added SQLite-backed `sessions`, `request_escalations`, and `outbox` tables plus background `OutboxWorker` with non-overlapping timeout polling, exponential backoff, `Retry-After` support, token redaction, and graceful drain on shutdown.
+- **Query optimization:** Added SQL pre-filtering (`donors.listEligibleByBloodTypes`) and batched rate-limit counts (`alerts.countSinceByDonors`).
+
+### Phase C — WhatsApp Readiness, Test Coverage & CI
+- **WhatsApp Cloud API readiness:** HMAC-SHA256 webhook signature verification, batched webhook/status/contacts parsing, `location_request_message`, interactive list payloads (4–10 actions), image captions with length truncation, and 429/permanent HTTP error classification.
+- **Test coverage:** Added focused unit tests for `dedup`, `request`, `requestFlow`, `seed`, `sqlite`, `outboxWorker`, and expanded `whatsapp` adapter coverage.
+- **Production build & CI:** Added `kuruthi-thozhan-telegram/tsconfig.build.json` to exclude `*.test.ts` and `vitest.config.ts` from `dist/`, added root `format` / `format:check` workspace scripts, and added GitHub Actions CI (`.github/workflows/ci.yml`) running `typecheck`, `build`, and `test` on Node 22.
+
 ## Open Design Items (v1.1)
 
-1. **`STANDBY` vs immediate `FULFILLED` auto-lock:** Donors who accept can still be deferred during hospital screening (low Hb, recent illness, cross-match). Candidate improvement: transition `accepted >= unitsNeeded` to `STANDBY` (pausing new alerts rather than permanently locking), automatically reopening to `OPEN` if the donor is marked `Not donated` or cancels, and locking permanently only on `/close` or confirmed donations reaching `unitsNeeded`.
-2. **Donation confirmation UX:** Finalize the exact confirmation flow (hospital/coordinator vs dual donor+requester confirmation) before v1.1 rollout.
-3. **Configurable rate-limit env var:** Expose `MAX_ALERTS_PER_24H` (default `3`) if needed during QA testing.
+1. **`STANDBY` vs immediate `FULFILLED` auto-lock on screening deferral:** Donors who accept can still be deferred during hospital screening (low Hb, recent illness, cross-match). Decide whether `accepted >= unitsNeeded` transitions to `STANDBY` (pausing new alerts while automatically reopening on deferral/cancellation) and locks permanently only on `/close` or confirmed donations reaching `unitsNeeded`.
+2. **Finalized `Confirm Donation` UX:** Decide between hospital/coordinator confirmation vs dual donor+requester confirmation before v1.1 rollout.
+3. **`hospitalVerification.ts` wiring decision:** Decide whether to wire the standalone `hospitalVerification.ts` service into the live hospital onboarding/verification flow or archive it.
+4. **Configurable rate-limit env var:** Expose `MAX_ALERTS_PER_24H` (default `3`) if needed during QA testing.
 
 ## Phase 2 — WhatsApp Rollout (Campus & College Hospital First)
 

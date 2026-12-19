@@ -13,7 +13,9 @@
     "test": "npm run test --workspace=kuruthi-thozhan-telegram",
     "test:watch": "npm run test:watch --workspace=kuruthi-thozhan-telegram",
     "typecheck": "npm run typecheck --workspace=kuruthi-thozhan-telegram",
-    "lint": "npm run lint --workspace=kuruthi-thozhan-telegram"
+    "lint": "npm run lint --workspace=kuruthi-thozhan-telegram",
+    "format": "npm run format --workspace=kuruthi-thozhan-telegram",
+    "format:check": "npm run format:check --workspace=kuruthi-thozhan-telegram"
   },
   "engines": {
     "node": ">=22"
