@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/badge/release-v1.0.0--mvp-b91c1c)](https://github.com/Kabe-Innovates/KuruthiThozhan/releases/tag/v1.0.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.4-3178c6)](https://www.typescriptlang.org/)
-[![Node](https://img.shields.io/badge/Node-%3E%3D18-339933)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/Node-%3E%3D22-339933)](https://nodejs.org/)
 [![Tests](https://img.shields.io/badge/tests-295%20passing-16a34a)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate)](LICENSE)
 
@@ -19,7 +19,7 @@ KuruthiThozhan coordinates emergency blood requests with nearby, compatible, ava
 - **Zero App Friction:** Donors and requesters interact entirely inside Telegram (and WhatsApp in Phase 2).
 - **Targeted 1-to-1 Dispatch:** Matches ABO/Rh compatibility and spherical Haversine distance around the selected hospital—no broadcasting to public groups.
 - **Spam & Duplicate Resistant:** Verified coordinators dispatch directly. Public requests require coordinator approval with optional requisition slip photos, 24-hour patient soft deduplication, non-hospital location clustering, and a 3 alerts / donor / 24h cap.
-- **Privacy by Design:** Donor phone numbers are salted and hashed immediately (`SHA-256`), GPS coordinates are encrypted at rest (`AES-256-GCM`), patient references never reach donors, and donor contact sharing requires explicit per-emergency consent.
+- **Privacy by Design:** Donor phone numbers are normalized (E.164/India) and HMAC-SHA256 hashed immediately, GPS coordinates are encrypted at rest (`AES-256-GCM`), patient references never reach donors, and donor contact sharing requires explicit per-emergency consent.
 - **Sustainable Donor Pools:** Bounded cooldown-only availability (`1–90 days`, auto-reset with notification) prevents donors from disappearing behind forgotten permanent "unavailable" flags.
 
 ---
@@ -117,7 +117,7 @@ Verified coordinators dispatch immediately (unless flagged as a duplicate). Publ
 ## Getting Started
 
 ### Prerequisites
-- Node.js `>= 18.0.0`
+- Node.js `>= 22.0.0`
 - npm `>= 9.0.0`
 - A bot token from `@BotFather`
 
@@ -144,7 +144,7 @@ Fill in `kuruthi-thozhan-telegram/.env`:
 | `TELEGRAM_BOT_TOKEN` | BotFather HTTP API token |
 | `ADMIN_TELEGRAM_IDS` | Comma-separated **numeric** chat IDs (run `/myid` on the bot) |
 | `COORDINATOR_TELEGRAM_IDS` | Optional additional numeric coordinator chat IDs |
-| `PHONE_HASH_SALT` | Secret salt for SHA-256 phone hashing |
+| `PHONE_HASH_SALT` | Secret salt for HMAC-SHA256 phone hashing (≥16 chars, required) |
 | `LOCATION_ENC_KEY` | 64-hex-char (32-byte) AES-256-GCM encryption key |
 | `DB_PATH` | SQLite file path (default `./data/kuruthi-thozhan.db`) |
 | `SEED_FILE` | Path to hospital/chapter seed file (default `./seed.json`) |

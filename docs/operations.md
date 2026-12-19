@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Node.js `>= 18.0.0` (verified on `v22.23.2`)
+- Node.js `>= 22.0.0` (verified on `v22.23.2`)
 - npm `>= 9.0.0`
 - A Telegram Bot token from `@BotFather`
 
@@ -24,8 +24,8 @@ Copy `kuruthi-thozhan-telegram/.env.example` to `.env`:
 | `COORDINATOR_TELEGRAM_IDS` | Optional | Additional comma-separated **numeric** coordinator chat IDs. |
 | `DB_PATH` | Optional | SQLite file path (default `./data/kuruthi-thozhan.db`). |
 | `SEED_FILE` | Optional | Path to seed JSON file (default `./seed.json`). |
-| `PHONE_HASH_SALT` | Yes (prod) | Fixed secret salt for SHA-256 phone hashing (keep stable for cross-platform unification). |
-| `LOCATION_ENC_KEY` | Yes (prod) | Fixed 64-hex-char (32-byte) AES-256-GCM key so encrypted donor locations remain decryptable after restart. |
+| `PHONE_HASH_SALT` | Yes | Fixed secret salt (≥16 chars) for HMAC-SHA256 phone hashing (fails closed if missing/placeholder). |
+| `LOCATION_ENC_KEY` | Yes | Fixed 64-hex-char (32-byte) AES-256-GCM key (fails closed if missing/invalid). |
 | `WHATSAPP_API_TOKEN` | Phase 2 | Meta Cloud API system user token. |
 | `WHATSAPP_PHONE_NUMBER_ID` | Phase 2 | Meta WhatsApp Phone Number ID. |
 
@@ -87,5 +87,5 @@ npm test --workspace=kuruthi-thozhan-telegram
 - **`0` donors alerted even though donors are available:** Check whether test donors hit the **3 alerts / 24h cap** (now shown directly in dispatch replies as `(N skipped: 24h alert cap)`), or whether the donor pin is more than `10 km` from the selected **hospital** coordinates.
 - **Resetting test alerts without deleting donor profiles:**
   ```bash
-  node -e "const DB=require('better-sqlite3'); const db=new DB('kuruthi-thozhan-telegram/data/kuruthi-thozhan.db'); db.prepare('DELETE FROM alerts').run(); db.prepare('DELETE FROM interactions').run(); db.close();"
+  node --input-type=module -e "import Database from 'better-sqlite3'; const db=new Database('./kuruthi-thozhan-telegram/data/kuruthi-thozhan.db'); db.prepare('DELETE FROM alerts').run(); db.prepare('DELETE FROM interactions').run(); db.close();"
   ```

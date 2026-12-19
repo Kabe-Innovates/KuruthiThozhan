@@ -93,9 +93,9 @@ The SQLite adapter (`src/storage/sqlite.ts`) uses WAL mode and foreign keys. Sch
 
 ## Privacy and Security Design
 
-- **No plaintext donor phone numbers at rest:** Phones shared during registration are immediately hashed using `PHONE_HASH_SALT` (`hashPhone`).
+- **No plaintext donor phone numbers at rest:** Phones shared during registration are verified (`contact.user_id === from.id`), normalized, and immediately hashed with HMAC-SHA256 using `PHONE_HASH_SALT`.
 - **Location encryption at rest:** Donor GPS coordinates are encrypted with AES-256-GCM (`LOCATION_ENC_KEY`) and decrypted only transiently inside `dispatchWave()` for Haversine matching.
 - **No GPS coordinates leaked:** Requesters never see donor coordinates. Before acceptance, requesters see only anonymized match counts.
 - **Per-emergency donor contact consent:** After accepting and providing ETA, donors explicitly choose to share their phone number transiently (never saved in DB) or keep it private.
 - **Internal patient reference:** `patient_ref` (name/ward) is used solely for duplicate detection and coordinator review — never included in donor alerts.
-- **Data deletion and retention:** `/delete` permanently cascades deletion of the donor profile, platform links, alerts, reports, and interactions. The maintenance tick purges interaction records older than 90 days.
+- **Data deletion and retention:** `/delete` permanently deletes the donor profile, platform links, alerts, and interactions while anonymizing `legitimacy_reports.donor_id` to preserve anti-abuse trails. The maintenance tick purges interaction records older than 90 days and nulls out sensitive requester/patient fields on terminal requests older than 24 hours.
