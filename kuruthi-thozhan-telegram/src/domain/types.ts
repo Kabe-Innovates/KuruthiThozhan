@@ -44,11 +44,13 @@ export type MatchTier = (typeof MATCH_TIERS)[number];
 
 /** Lifecycle state of a blood request. */
 export const REQUEST_STATUSES = [
+  'PENDING_APPROVAL',
   'OPEN',
   'PARTIALLY_FULFILLED',
   'FULFILLED',
   'EXPIRED',
   'CLOSED',
+  'REJECTED',
 ] as const;
 export type RequestStatus = (typeof REQUEST_STATUSES)[number];
 

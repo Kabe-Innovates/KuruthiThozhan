@@ -98,6 +98,8 @@ export interface DonorProfile {
   readonly lastInteractedPlatform?: Platform;
   /** Whether the donor consented to receive alerts (Req 1.7). */
   readonly consent: boolean;
+  /** Optional institutional chapter affiliation (e.g. "nss_loyola"). */
+  readonly chapterId?: string;
 }
 
 /**
@@ -129,6 +131,8 @@ export interface Hospital {
   readonly tokenExpiry?: Date;
   /** Whether the hospital is currently suspended (Req 9.4). */
   readonly suspended: boolean;
+  /** Optional known coordinates of the hospital (used for dropdown & spam exemption). */
+  readonly location?: Location;
 }
 
 /**
@@ -149,6 +153,26 @@ export interface BloodRequest {
   /** Current search radius in km, starting at the 10 km default (Req 4.4/4.7). */
   readonly currentRadiusKm: number;
   readonly createdAt: Date;
+  /** Platform the requester initiated this request from. */
+  readonly requesterPlatform?: Platform;
+  /** Platform-native id of the requester (for notifications and /close auth). */
+  readonly requesterPlatformId?: string;
+  /** Requester callback phone number (shown on coordinator approval and donor accept). */
+  readonly requesterContact?: string;
+  /** Mandatory GPS pin of the requester (used for non-hospital spam cluster detection). */
+  readonly requesterLocation?: Location;
+  /** Normalized internal patient reference (name/ward) for dedup only; never sent to donors. */
+  readonly patientRef?: string;
+  /** Optional uploaded requisition slip photo file id (for coordinator approval). */
+  readonly slipPhotoFileId?: string;
+  /** Optional human-readable reason why the request was flagged for review. */
+  readonly flaggedReason?: string;
+  /** Platform id of the coordinator who approved/rejected this request. */
+  readonly approvedBy?: string;
+  /** Current dispatch tier stage ('EXACT' initially, 'COMPATIBLE' after 15m). */
+  readonly tierStage?: MatchTier;
+  /** Timestamp when the current dispatch wave was sent. */
+  readonly lastDispatchedAt?: Date;
 }
 
 /**
@@ -198,4 +222,20 @@ export interface LegitimacyReport {
   readonly requestId?: RequestId;
   /** Timestamp used by rolling-window suspension/review evaluation. */
   readonly createdAt: Date;
+}
+
+/** Institutional chapter (college NSS/NCC unit, Rotary/Lions club). */
+export interface Chapter {
+  readonly id: string;
+  readonly name: string;
+  readonly location?: Location;
+}
+
+/** A verified coordinator who can raise requests directly and approve public requests. */
+export interface Coordinator {
+  readonly platform: Platform;
+  readonly platformId: string;
+  readonly name: string;
+  readonly chapterId?: string;
+  readonly active: boolean;
 }
