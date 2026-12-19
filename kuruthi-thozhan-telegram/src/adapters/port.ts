@@ -84,6 +84,16 @@ export interface InboundMessage {
    */
   readonly contactPhone?: string;
   /**
+   * Whether the platform verified the shared contact belongs to the sender
+   * (e.g., Telegram `contact.user_id === message.from.id`).
+   */
+  readonly contactSelfVerified?: boolean;
+  /**
+   * Chat scope where the message arrived (`'private'` for 1-to-1 DMs).
+   * Sensitive commands/flows should reject non-private chats.
+   */
+  readonly chatType?: 'private' | 'group' | 'supergroup' | 'channel';
+  /**
    * Platform-native file identifier for an uploaded photo (`kind: 'photo'`).
    */
   readonly photoFileId?: string;
@@ -195,6 +205,11 @@ export interface OutboundMessage {
    * requisition slip photo to a coordinator for approval).
    */
   readonly photoFileId?: string;
+  /**
+   * When true, asks the adapter to dismiss any previously displayed reply
+   * keyboard (e.g. Telegram `remove_keyboard: true`) after contact/location input.
+   */
+  readonly clearKeyboard?: boolean;
 }
 
 /**
@@ -235,6 +250,10 @@ export interface DeliveryResult {
   readonly error?: string;
   /** Number of attempts made (≥ 1); supports the ≤ 3 retry policy (Req 7.7). */
   readonly attempts?: number;
+  /** Optional server-provided retry delay in seconds (e.g. Telegram HTTP 429). */
+  readonly retryAfterSec?: number;
+  /** True when the failure is permanent (e.g. 400/403 blocked bot) and should not retry. */
+  readonly permanent?: boolean;
 }
 
 /**

@@ -187,6 +187,16 @@ function buildFullBodyText(msg: OutboundMessage): string {
 /* WhatsAppAdapter Implementation                                             */
 /* -------------------------------------------------------------------------- */
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+function redactWhatsAppError(message: string, token: string): string {
+  let redacted = message.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  if (token.length > 0) {
+    redacted = redacted.split(token).join('[REDACTED]');
+  }
+  return redacted;
+}
+
 export class WhatsAppAdapter implements PlatformAdapter {
   public readonly platform: Platform = 'WHATSAPP';
   private readonly sendFn: WhatsAppSendFn;
@@ -195,13 +205,20 @@ export class WhatsAppAdapter implements PlatformAdapter {
 
   public constructor(options: WhatsAppAdapterOptions = {}) {
     this.phoneNumberId = options.phoneNumberId ?? process.env['WHATSAPP_PHONE_NUMBER_ID'] ?? '';
-    this.apiBaseUrl = (options.apiBaseUrl ?? 'https://graph.facebook.com/v19.0').replace(/\/+$/, '');
+    const rawBaseUrl = (options.apiBaseUrl ?? 'https://graph.facebook.com/v19.0').replace(/\/+$/, '');
+    const parsedUrl = new URL(rawBaseUrl);
+    if (parsedUrl.protocol !== 'https:') {
+      throw new Error(`WhatsApp apiBaseUrl must use https: protocol, got ${parsedUrl.protocol}`);
+    }
+    this.apiBaseUrl = rawBaseUrl;
 
     if (options.sendFn !== undefined) {
       this.sendFn = options.sendFn;
     } else {
       const token = options.apiToken ?? process.env['WHATSAPP_API_TOKEN'] ?? '';
       this.sendFn = async (endpoint, payload) => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
         try {
           const res = await fetch(endpoint, {
             method: 'POST',
@@ -210,17 +227,24 @@ export class WhatsAppAdapter implements PlatformAdapter {
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify(payload),
+            signal: controller.signal,
           });
           if (!res.ok) {
-            const errText = await res.text();
-            return { ok: false, error: `WhatsApp API error (${res.status}): ${errText}` };
+            const errText = await res.text().catch(() => '');
+            return {
+              ok: false,
+              error: redactWhatsAppError(`WhatsApp API error (${res.status}): ${errText}`, token),
+            };
           }
           return { ok: true };
         } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
           return {
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: redactWhatsAppError(rawMsg, token),
           };
+        } finally {
+          clearTimeout(timeoutId);
         }
       };
     }
@@ -251,6 +275,15 @@ export class WhatsAppAdapter implements PlatformAdapter {
       const changes = webhook.entry?.[0]?.changes;
       const value = changes?.[0]?.value;
       msgObj = value?.messages?.[0];
+      if (msgObj === undefined) {
+        return {
+          platform: this.platform,
+          senderId: '',
+          kind: 'text',
+          text: '',
+          timestamp: defaultDate,
+        };
+      }
     } else if (typeof payload['from'] === 'string') {
       // Case 2: Direct message object
       msgObj = raw as WhatsAppInboundMessage;
@@ -395,13 +428,19 @@ export class WhatsAppAdapter implements PlatformAdapter {
       const result = await this.sendFn(endpoint, bodyToSend);
       return result.ok
         ? { ok: true, platform: this.platform, recipient, attempts: 1 }
-        : { ok: false, platform: this.platform, recipient, error: result.error ?? 'WhatsApp delivery failed', attempts: 1 };
+        : {
+            ok: false,
+            platform: this.platform,
+            recipient,
+            error: redactWhatsAppError(result.error ?? 'WhatsApp delivery failed', ''),
+            attempts: 1,
+          };
     } catch (err) {
       return {
         ok: false,
         platform: this.platform,
         recipient,
-        error: err instanceof Error ? err.message : String(err),
+        error: redactWhatsAppError(err instanceof Error ? err.message : String(err), ''),
         attempts: 1,
       };
     }

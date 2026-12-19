@@ -11,13 +11,13 @@ import {
 const adapter = new TelegramAdapter();
 
 describe('TelegramAdapter.parseInbound', () => {
-  it('normalizes a text message and derives senderId from chat id', () => {
+  it('normalizes a text message and derives senderId from from id', () => {
     const inbound = adapter.parseInbound({
       message: { chat: { id: 12345 }, from: { id: 999 }, date: 1700000000, text: 'A+' },
     });
     expect(inbound).toMatchObject({
       platform: 'TELEGRAM',
-      senderId: '12345',
+      senderId: '999',
       kind: 'text',
       text: 'A+',
     });
@@ -33,7 +33,7 @@ describe('TelegramAdapter.parseInbound', () => {
     expect(inbound.senderId).toBe('7');
   });
 
-  it('normalizes a callback query into an action with the payload', () => {
+  it('normalizes a callback query into an action with senderId from from id', () => {
     const inbound = adapter.parseInbound({
       callback_query: {
         from: { id: 42 },
@@ -43,7 +43,7 @@ describe('TelegramAdapter.parseInbound', () => {
     });
     expect(inbound.kind).toBe('action');
     expect(inbound.actionPayload).toBe('accept:alert-1');
-    expect(inbound.senderId).toBe('555');
+    expect(inbound.senderId).toBe('42');
   });
 
   it('falls back to from id when chat id is absent', () => {
