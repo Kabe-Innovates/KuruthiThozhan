@@ -66,13 +66,14 @@ kuruthi-thozhan-telegram/
 ├── seed.json                   # Initial hospitals (with coords), chapters, coordinators
 ├── .env.example                # Required environment variables
 └── src/
-    ├── main.ts                 # Composition root, long-polling daemon, maintenance timer
-    ├── adapters/               # PlatformAdapter port, HTTP client, Telegram & WhatsApp adapters
+    ├── main.ts                 # Composition root, long-polling daemon, outbox & maintenance timers
+    ├── ports/                  # Canonical hexagonal ports (messaging.ts, storage.ts)
+    ├── adapters/               # HTTP client, Telegram & WhatsApp adapters (port.ts re-exports)
     ├── domain/                 # Pure ABO/Rh compatibility, Haversine distance, matching, entities
-    ├── services/               # Dedup, request validation, alert broadcast/lifecycle, privacy,
-    │                           # identity, profile/cooldowns, rate limits, tracking, delivery
-    ├── orchestrator/           # Registration, request creation, and central orchestrator FSMs
-    └── storage/                # Repository interfaces, SQLite implementation, seed loader
+    ├── services/               # Dedup, request validation, alert broadcast/lifecycle, outboxWorker,
+    │                           # privacy, identity, profile/cooldowns, rate limits, tracking, delivery
+    ├── orchestrator/           # helpers, presenters, registration, requestFlow, central orchestrator
+    └── storage/                # SQLite adapter, sqlite/{schema,mappers}.ts (v2 migrations), seed loader
 ```
 
 ## SQLite Persistence Schema
@@ -89,7 +90,11 @@ The SQLite adapter (`src/storage/sqlite.ts`) uses WAL mode and foreign keys. Sch
 | `blood_requests` | Requests including hospital location, mandatory requester GPS pin, `requester_contact`, internal `patient_ref`, optional `slip_photo_file_id`, `flagged_reason`, `tier_stage`, and `last_dispatched_at`. |
 | `alerts` | Per-`(request_id, donor_id)` alert lifecycle (`SENT`, `ACCEPTED`, `DECLINED`, `EXPIRED`, `SUPERSEDED`) and `eta_minutes`. |
 | `interactions` | Audit log for the 90-day retention purge (`ALERT_SENT`, `ACCEPTED`, `DECLINED`, `EXPIRED`). |
-| `legitimacy_reports` | Distinct-donor reports driving 30-day review flags (3 reports) and 7-day auto-suspension (5 distinct donors). |
+| `legitimacy_reports` | Distinct-donor reports driving 30-day review flags (3 reports) and 7-day auto-suspension (5 distinct donors), with partial unique dedup index. |
+| `bot_state` | Durable runtime state (e.g., `telegram:last_update_id` polling offset). |
+| `sessions` | Durable multi-step conversation FSM sessions (survive restarts; evicted by TTL and `MAX_SESSIONS`). |
+| `request_escalations` | Sent 1h/2h escalation markers per request (prevents duplicate notices after restart). |
+| `outbox` | Persistent delivery queue drained asynchronously by `OutboxWorker` (exponential backoff, HTTP 429 `retry_after`, permanent error termination). |
 
 ## Privacy and Security Design
 
